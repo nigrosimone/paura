@@ -23,6 +23,15 @@ pub struct Ctx {
     priv kind: Kind = Kind.Text,
     priv shut: bool = false,
     priv extra: Vec<u8>,
+    /// The Content-Type, when it is none of [[Kind]].
+    priv mime: Vec<u8> = [],
+    /// There is something in `extra`, `mime` or `named`.
+    priv special: bool = false,
+    /// The file that the handler wants to send. A long one stays open in `fd`, with `left` bytes.
+    priv filed: bool = false,
+    priv named: str = "",
+    priv fd: i32 = -1i32,
+    priv left: u64 = 0,
     /// Milliseconds until the answer goes on, or -1.
     priv wait_ms: i64 = -1i64,
     priv wait_run: u32 = 0,
@@ -98,6 +107,31 @@ pub fn Ctx.query_int(c: Ctx, name: [u8]) -> Option<i64> {
     .None
 }
 
+/// The query parameter `name` as text, decoded. `.None` when it is not there or is not UTF-8.
+pub fn Ctx.query_text(c: Ctx, name: [u8]) -> Option<str> { field_of(c.inp, c.h.query, c.h.query_end, name) }
+
+/// The same for a form in the body, `application/x-www-form-urlencoded`.
+pub fn Ctx.form_text(c: Ctx, name: [u8]) -> Option<str> { field_of(c.inp, c.h.body, c.h.body_end, name) }
+
+/// The first `name=value` in `b[from..end]`, where they are divided by `&`.
+priv fn field_of(b: [u8], from: u64, end: u64, name: [u8]) -> Option<str> {
+    let at = from
+    while at < end {
+        let e = std.bytes.find_byte(b, at, end, '&')
+        let k = std.bytes.find_byte(b, at, e, '=')
+        let same = if k - at == name.len { std.bytes.eq(b[at..k], name) } else { false }
+        if !same && k - at > name.len { same = match decode(b[at..k], true) { .Some(s) => std.bytes.eq(s, name), .None => false } }
+        if same { return decode(b[least(k + 1, e)..e], true) }
+        at = e + 1
+    }
+    .None
+}
+
+/// Percent-decoded text. In a form a `+` is a space.
+priv fn decode(b: [u8], form: bool) -> Option<str> {
+    try { .Some(std.text.from_utf8(if form { std.enc.percent_decode_form_bytes(b)? } else { std.enc.percent_decode_bytes(b)? })?) } catch { _ => .None }
+}
+
 /// The path parameter `i`, in the order of the pattern.
 pub fn Ctx.param(c: Ctx, i: u64) -> [u8] {
     if i >= c.nparams { return "" }
@@ -108,6 +142,9 @@ pub fn Ctx.param_int(c: Ctx, i: u64) -> Option<i64> {
     let p = c.param(i)
     read_int(p, 0, p.len)
 }
+
+/// The same as text, decoded: it may have a `/` in it. `.None` when it is not UTF-8.
+pub fn Ctx.param_text(c: Ctx, i: u64) -> Option<str> { decode(c.param(i), false) }
 
 /// The body as an integer.
 pub fn Ctx.body_int(c: Ctx) -> Option<i64> { read_int(c.inp, c.h.body, c.h.body_end) }
@@ -125,10 +162,14 @@ pub fn Ctx.wait(mut c: Ctx, ms: i64, then: Later, arg: i64) {
     c.wait_arg = arg
 }
 
-/// Adds a response field. A name or value with a control byte in it is left out.
+/// Adds a response field, or changes the Content-Type. A name or value with a control byte in it is
+/// left out, and so is the length, which is told anyway.
 pub fn Ctx.set_header(mut c: Ctx, name: [u8], value: [u8]) {
     for b in name { if b <= ' ' || b == ':' || b >= 127u8 { return } }
     for b in value { if b < ' ' && b != 9u8 { return } }
+    if name.len == 12 && name_is(name, 0, "content-type") { set_mime(mut c, value); return }
+    if (name.len == 14 && name_is(name, 0, "content-length")) || (name.len == 17 && name_is(name, 0, "transfer-encoding")) { return }
+    c.special = true
     if (name.len == 16 && name_is(name, 0, "content-encoding")) || (name.len == 13 && name_is(name, 0, "cache-control") && has_token(value, 0, value.len, "no-transform")) { c.as_is = true }
     c.extra.push_bytes(name)
     c.extra.push_bytes(": ")
@@ -147,6 +188,9 @@ priv fn Ctx.grow_out(mut c: Ctx, n: u64) {
     let want = most(c.out.len() * 2, c.at + n + PAD)
     c.out.resize_u8(want, 0u8)
 }
+
+/// The same for the other files.
+priv fn make_room(mut c: Ctx, n: u64) { c.room(n) }
 
 /// Appends to the body.
 pub fn Ctx.write(mut c: Ctx, bytes: [u8]) {
@@ -202,6 +246,32 @@ pub fn Ctx.write_json(mut c: Ctx, d: Doc) {
     c.at = doc_write(d, mut c.out, at, mut c.frames)
 }
 
+/// What [[Ctx.respond]] sends. A file is a directory and a name, as in [[Ctx.file]].
+pub enum Body { Empty, Text(str), Html(str), Bytes([u8]), File(str, str) }
+
+/// The whole answer in one call: status, fields and body.
+pub fn Ctx.respond(mut c: Ctx, code: u16, fields: [(str, str)], body: Body) {
+    c.at = c.from
+    c.code = code
+    c.kind = match body { .Html(_) => Kind.Html, .Bytes(_) => Kind.Bytes, _ => Kind.Text }
+    for f in fields { c.set_header(f.0, f.1) }
+    match body {
+        .Empty => {},
+        .Text(s) => c.write(s),
+        .Html(s) => c.write(s),
+        .Bytes(b) => c.write(b),
+        .File(dir, name) => c.file(dir, name),
+    }
+}
+
+/// The same, with `x` as JSON.
+pub fn Ctx.respond_json<T: ToJson>(mut c: Ctx, code: u16, fields: [(str, str)], x: T) {
+    c.at = c.from
+    c.code = code
+    for f in fields { c.set_header(f.0, f.1) }
+    c.json(x)
+}
+
 /// Starts a response: its body goes [[HEAD_ROOM]] past the end of the output.
 @inline(always)
 priv fn begin_response(mut c: Ctx) {
@@ -213,7 +283,12 @@ priv fn begin_response(mut c: Ctx) {
     c.coding = Coding.Plain
     c.as_is = false
     c.wait_ms = -1i64
-    c.extra.clear()
+    if c.special {
+        c.special = false
+        c.extra.clear()
+        c.mime.clear()
+        c.filed = false
+    }
 }
 
 @inline(always)
@@ -228,7 +303,7 @@ priv fn digits10(n: u64) -> u64 {
 /// of the response before it when they go out in one send, or 0.
 @inline(always) @overflow(wrap)
 priv fn finish_response(mut c: Ctx, prev: u64) -> u64 {
-    if c.code != 200u16 || c.shut || !c.extra.is_empty() || c.h.method == Method.Head { return c.finish_full(prev) }
+    if c.code != 200u16 || c.shut || c.special || c.h.method == Method.Head { return c.finish_full(prev) }
     let len = c.at - c.from
     let k = kind_index(c.kind)
     let hl = c.head_lens[k]
@@ -276,7 +351,7 @@ priv fn reason(code: u16) -> str {
 @inline(never)
 priv fn Ctx.finish_full(mut c: Ctx, prev: u64) -> u64 {
     let empty = c.code == 204u16 || c.code == 304u16
-    let len = c.at - c.from
+    let len = c.at - c.from + c.left
     let head: Vec<u8> = Vec.with_capacity_u8(256 + c.extra.len())
     head.push_bytes("HTTP/1.1 ")
     head.push_bytes("${c.code}")
@@ -286,7 +361,13 @@ priv fn Ctx.finish_full(mut c: Ctx, prev: u64) -> u64 {
     let hl = c.head_lens[kind_index(c.kind)]
     // From the CR after "HTTP/1.1 200 OK": Content-Type and Date, then Content-Length.
     let to = if empty { hl - 16 } else { hl }
-    head.push_bytes(c.heads[row + 15..row + to])
+    let skip = 15u64
+    if !c.mime.is_empty() {
+        head.push_bytes("\r\nContent-Type: ")
+        head.push_bytes(c.mime)
+        skip = 31 + TYPES[kind_index(c.kind)].len
+    }
+    head.push_bytes(c.heads[row + skip..row + to])
     if !empty { head.push_bytes("$len"); head.push_bytes("\r\n") }
     let e = coding_index(c.coding)
     let coding: [u8] = CODING_TEXT[e]

@@ -1,0 +1,137 @@
+/// A file as the body. The handler only names it, and the worker reads it.
+namespace paura
+
+/// A file up to this size is read into the answer. A longer one follows its head in parts.
+priv const PART: u64 = 65_536
+/// Parts for one connection before the others get their turn.
+priv const PARTS: u64 = 16
+
+/// A file on its way to a connection.
+@derive(Copy)
+priv struct Sending { i: u32, fd: i32, at: u64, left: u64 }
+
+/// Answers with the file `name` of the directory `dir`, after what is written already. The name may
+/// come from the client: with a `..` in its path it is a 404, as when there is no such file. The
+/// Content-Type comes from the name, unless there is one.
+pub fn Ctx.file(mut c: Ctx, dir: str, name: str) {
+    c.named = if goes_up(name) { "" } else { "$dir/$name" }
+    c.filed = true
+    c.special = true
+}
+
+/// Text, which is worth compressing.
+priv fn is_text(mime: [u8]) -> bool {
+    std.bytes.starts_with(mime, "text/") || std.bytes.rfind(mime, "json") is .Some(_) || std.bytes.rfind(mime, "javascript") is .Some(_) || std.bytes.rfind(mime, "xml") is .Some(_)
+}
+
+priv fn set_mime(mut c: Ctx, mime: [u8]) {
+    c.mime.clear()
+    c.mime.push_bytes(mime)
+    c.special = true
+    c.kind = if is_text(mime) { Kind.Text } else { Kind.Bytes }
+}
+
+/// Whether a part of the path is `..`, or a byte of it is 0.
+priv fn goes_up(p: [u8]) -> bool {
+    let from = 0u64
+    for i in 0..p.len + 1 {
+        if i < p.len && p[i] == 0u8 { return true }
+        if i == p.len || p[i] == '/' {
+            if i - from == 2 && p[from] == '.' && p[from + 1] == '.' { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// Opens the file the handler named, and reads a short one.
+@inline(never)
+priv fn load_file(mut c: Ctx) needs { Kernel } {
+    let path = std.mem.replace(mut c.named, "")
+    c.filed = false
+    drop_file(mut c)
+    let code = open_file(mut c, path)
+    if code == 0u16 { return }
+    // Nothing of the answer that the handler wanted.
+    c.at = c.from
+    c.extra.clear()
+    c.mime.clear()
+    c.kind = Kind.Text
+    c.code = code
+    c.write(reason(code))
+}
+
+/// 0, or the status that says what is wrong.
+priv fn open_file(mut c: Ctx, path: str) -> u16 needs { Kernel } {
+    // O_NONBLOCK | O_CLOEXEC: a pipe with nobody at the other end does not stop the worker.
+    let fd = try { Kernel.open(c_text(path), 0x80800)? } catch {
+        std.os.Errno { code } => return if code == 2i32 || code == 20i32 { 404 } else if code == 13i32 { 403 } else { 500 },
+    }
+    let st: [u64; 18] = [0; 18]
+    try { let _ = Kernel.fstat(fd, mut st)? } catch { std.os.Errno { .. } => st[3] = 0 }
+    if st[3] & 0xf000 != 0x8000 { let _ = Kernel.close(fd); return 404 }
+    if c.mime.is_empty() { set_mime(mut c, std.mime.from_path(path) ?? "application/octet-stream") }
+    let size = st[6]
+    if size > PART { c.fd = fd; c.left = size; return 0 }
+    make_room(mut c, size)
+    let end = c.at + size
+    let ok = true
+    while c.at < end {
+        let n = try { Kernel.pread(fd, mut c.out.slice_mut(c.at, end), (size - (end - c.at)).to_i64())? } catch { std.os.Errno { .. } => { ok = false; break } }
+        if n == 0i64 { break }
+        c.at += n.to_u64()
+    }
+    let _ = Kernel.close(fd)
+    if ok { 0 } else { 500 }
+}
+
+/// Closes a long file that will not go out.
+@inline(never)
+priv fn drop_file(mut c: Ctx) needs { Kernel } {
+    if c.fd >= 0i32 { let _ = Kernel.close(c.fd) }
+    c.fd = -1i32
+    c.left = 0
+}
+
+/// Gives the long file of this answer to its connection, which sends it after the head. The next
+/// request waits for the end of it. False when the answer has no body.
+@inline(never)
+priv fn begin_file(mut w: Worker, i: u64) -> bool needs { Kernel } {
+    if w.c.h.method == Method.Head || w.c.code == 204u16 || w.c.code == 304u16 { drop_file(mut w.c); return false }
+    w.files.push(Sending { i: i.to_u32(), fd: w.c.fd, at: 0, left: w.c.left })
+    w.c.fd = -1i32
+    w.c.left = 0
+    w.conns[i].file = true
+    w.conns[i].ready = true
+    w.conns[i].shut = w.c.shut
+    true
+}
+
+priv fn file_of(w: Worker, i: u64) -> u64 {
+    let k = 0u64
+    while w.files[k].i.to_u64() != i { k += 1 }
+    k
+}
+
+@inline(never)
+priv fn end_file(mut w: Worker, i: u64) needs { Kernel } {
+    let k = file_of(w, i)
+    let _ = Kernel.close(w.files[k].fd)
+    let _ = w.files.swap_remove(k) catch { _ => return }
+    w.conns[i].file = false
+}
+
+/// Reads the next part into `tx`. False when the file has become shorter.
+priv fn next_part(mut w: Worker, i: u64) -> bool needs { Kernel } {
+    let k = file_of(w, i)
+    let x = w.files[k]
+    w.conns[i].tx.resize_u8(least(x.left, PART), 0u8)
+    w.conns[i].sent = 0
+    let n = try { Kernel.pread(x.fd, mut w.conns[i].tx, x.at.to_i64())?.to_u64() } catch { std.os.Errno { .. } => 0 }
+    if n == 0 { return false }
+    w.conns[i].tx.truncate(n)
+    w.files[k].at = x.at + n
+    w.files[k].left = x.left - n
+    if x.left == n { end_file(mut w, i) }
+    true
+}

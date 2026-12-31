@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Connections move between workers with the load, and no answer is lost on the way.
-Usage: gather.py PORT PID WORKERS LOAD|- [TLS]. PID is the process with the workers, LOAD the built load.c."""
+Usage: gather.py PORT PID WORKERS LOAD|- FILES [TLS]. PID is the process with the workers, LOAD the built load.c."""
 import glob, os, random, re, socket, ssl, sys, time
 
-PORT, PID, N = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]); LOAD = sys.argv[4].strip("-"); TLS = len(sys.argv) > 5; fails = 0; rnd = random.Random(5)
+PORT, PID, N = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]); LOAD = sys.argv[4].strip("-"); FILES = sys.argv[5]; TLS = len(sys.argv) > 6; fails = 0; rnd = random.Random(5)
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 
 def conn():
@@ -60,6 +60,16 @@ for c in cs: c.sendall(ask(1)); answer(c, 1)
 first = spread(); check("64 connections, all workers", sum(first) == 64 and len(first) == N, first)
 done, bad = calm(cs, 4); now = spread()
 check("calm: all answers", bad == 0, f"{done} requests"); check("calm: one worker has them", now[0] >= 62 and sum(now) == 64, now)
+# A file on its way stays with its worker, and the connection moves after it.
+data = open(FILES + "/long.bin", "rb").read(); fs = [conn() for _ in range(12)]
+for c in fs: c.sendall(b"GET /file/long.bin HTTP/1.1\r\nHost: x\r\n\r\n" + ask(7))
+done, bad = calm(cs, 1); ok = 0
+for c in fs:
+    try: ok += answer(c, 2) == [data, b"8"]
+    except Exception as e: print(repr(e))
+check("files: all whole", bad == 0 and ok == 12, f"{ok} of 12")
+done, bad = calm(cs + fs, 2); now = spread(); check("files: one worker has them after", bad == 0 and now[0] >= 74 and sum(now) == 76, now)
+for c in fs: c.close()
 # Then more than one worker can do, from the C generator.
 if LOAD:
     import subprocess

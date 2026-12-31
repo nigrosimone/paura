@@ -73,7 +73,7 @@ pub fn compress<S>(mut c: Ctx, mut _s: S) { c.compress_body() }
 @overflow(wrap)
 priv fn Ctx.compress_body(mut c: Ctx) {
     let n = c.at - c.from
-    if n < LEAST_BODY || c.as_is || c.kind == Kind.Bytes || c.code == 204u16 || c.code == 206u16 || c.code == 304u16 { return }
+    if n < LEAST_BODY || c.as_is || c.left != 0 || c.kind == Kind.Bytes || c.code == 204u16 || c.code == 206u16 || c.code == 304u16 { return }
     c.coding = match c.header("accept-encoding") { .Some(v) => choose_coding(v), .None => Coding.Varies }
     if c.coding == Coding.Varies { return }
     let z = 0u64

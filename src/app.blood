@@ -60,7 +60,8 @@ pub fn App.route<S>(mut a: App<S>, method: Method, pattern: str, run: fn(mut Ctx
 pub fn App.get<S>(mut a: App<S>, pattern: str, run: fn(mut Ctx, mut S) -> ()) { a.route(Method.Get, pattern, run) }
 pub fn App.post<S>(mut a: App<S>, pattern: str, run: fn(mut Ctx, mut S) -> ()) { a.route(Method.Post, pattern, run) }
 
-/// Runs `f` before every handler. When it returns false its response is the answer.
+/// Runs `f` before every handler. When it returns false its response is the answer, and only what
+/// comes after the handlers still runs.
 pub fn App.use_before<S>(mut a: App<S>, f: fn(mut Ctx, mut S) -> bool) { a.before.push(f) }
 /// Runs `f` after every handler, before the head is written.
 pub fn App.use_after<S>(mut a: App<S>, f: fn(mut Ctx, mut S) -> ()) { a.after.push(f) }
@@ -122,22 +123,27 @@ priv fn App.find_slow<S>(a: App<S>, m: Method, mut c: Ctx) -> Result<u64, u16> {
 
 /// Writes the body of the answer to the parsed request.
 @inline(always)
-priv fn run_app<S>(a: App<S>, mut c: Ctx, mut s: S) {
-    for f in a.before { if !f(mut c, mut s) { return } }
-    match a.find(mut c) {
+priv fn run_app<S>(a: App<S>, mut c: Ctx, mut s: S) needs { Kernel } {
+    let go = true
+    for f in a.before { if !f(mut c, mut s) { go = false; break } }
+    if go { match a.find(mut c) {
         .Ok(r) => { let f = a.routes[r].run; f(mut c, mut s) },
         .Err(code) => { c.status(code); c.write(reason(code)) },
-    }
+    } }
     end_app(a, mut c, mut s)
 }
 
 /// What comes after a handler: an answer that did wait enough, then the middleware. Nothing yet
 /// when there is a wait.
 @inline(always)
-priv fn end_app<S>(a: App<S>, mut c: Ctx, mut s: S) {
+priv fn end_app<S>(a: App<S>, mut c: Ctx, mut s: S) needs { Kernel } {
     while c.wait_ms == 0i64 { go_on_app(a, mut c, mut s, c.wait_run, c.wait_arg) }
     if c.wait_ms > 0i64 { return }
-    for f in a.after { f(mut c, mut s) }
+    if c.filed { load_file(mut c) }
+    for f in a.after {
+        f(mut c, mut s)
+        if c.filed { load_file(mut c) }
+    }
 }
 
 @inline(always)

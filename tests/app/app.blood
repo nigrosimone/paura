@@ -8,7 +8,7 @@ namespace server
 @derive(paura.ToJson) struct Page { items: [Item], count: u64 }
 
 /// Each worker has its own rows, so a request writes its totals in them.
-priv struct State { items: Vec<Item>, doc: paura.Doc, later: paura.Later }
+priv struct State { items: Vec<Item>, doc: paura.Doc, later: paura.Later, file_later: paura.Later, dir: str }
 
 /// The sum of `a`, `b` and the body's number.
 @overflow(wrap)
@@ -57,12 +57,49 @@ priv fn echo(mut c: paura.Ctx, mut _s: State) {
     c.write_body()
 }
 
+/// What was asked, as decoded text.
+@derive(paura.ToJson) struct Texts { path: Option<str>, query: Option<str>, form: Option<str> }
+priv fn texts(mut c: paura.Ctx, mut _s: State) {
+    c.json(Texts { path: c.param_text(0), query: c.query_text("q"), form: c.form_text("f") })
+}
+
+/// One call for each kind of answer.
+priv fn whole(mut c: paura.Ctx, mut s: State) {
+    c.write("what an answer in one call replaces")
+    let kind = c.param_text(0) ?? ""
+    if kind == "text" { c.respond(201, [("Location", "/users/7"), ("X-Two", "2")], .Text("made")) }
+    else if kind == "html" { c.respond(200, [], .Html("<p>hi</p>")) }
+    else if kind == "bytes" { c.respond(202, [("content-type", "image/x-test"), ("content-length", "1")], .Bytes("\x00\x01")) }
+    else if kind == "json" { c.respond_json(422, [("Content-Type", "application/problem+json")], Rating { score: 1, count: 2 }) }
+    else if kind == "empty" { c.respond(204, [("x-gone", "yes")], .Empty) }
+    else if kind == "file" { c.respond(203, [("content-type", "text/x-mine"), ("X-File", "1")], .File(s.dir.clone(), "small.txt")) }
+    else { c.respond(404, [], .Text("no such kind")) }
+}
+
+priv fn file(mut c: paura.Ctx, mut s: State) { c.file(s.dir, c.param_text(0) ?? "") }
+priv fn file_after(mut c: paura.Ctx, mut s: State) { c.wait(c.param_int(0) ?? 0, s.file_later, 0) }
+priv fn file_now(mut c: paura.Ctx, mut s: State, _x: i64) { c.file(s.dir, "long.bin") }
+
+/// Stops a request with `X-Stop`, and marks the answers of one with `X-Mark`.
+priv fn guard(mut c: paura.Ctx, mut s: State) -> bool {
+    let .Some(v) = c.header("x-stop") else { return true }
+    if v.len == 4 { c.respond(403, [], .File(s.dir.clone(), "small.txt")) } else { c.respond(401, [("WWW-Authenticate", "Basic")], .Text("stop")) }
+    false
+}
+priv fn second(mut c: paura.Ctx, mut _s: State) -> bool {
+    if c.header("x-mark") is .Some(_) { c.set_header("X-Before", "second") }
+    true
+}
+priv fn mark(mut c: paura.Ctx, mut _s: State) {
+    if c.header("x-mark") is .Some(_) { c.set_header("X-After", "1") }
+}
+
 priv fn load(path: str) -> Vec<Item> needs { std.sys.Fs } {
     let raw: Vec<u8> = std.sys.Fs.read(path) catch { _ => return [] }
     std.json.decode_bytes<Vec<Item>>(raw) catch { _ => [] }
 }
 
-priv fn build(items: Vec<Item>) -> (paura.App<State>, State) {
+priv fn build(items: Vec<Item>, dir: str) -> (paura.App<State>, State) {
     let app: paura.App<State> = paura.App.new<State>()
     app.get("/baseline11", baseline)
     app.post("/baseline11", baseline)
@@ -70,7 +107,16 @@ priv fn build(items: Vec<Item>) -> (paura.App<State>, State) {
     app.post("/json", turn)
     app.get("/delay/{ms}", delay)
     app.post("/echo", echo)
+    app.get("/texts/{t}", texts)
+    app.post("/texts/{t}", texts)
+    app.get("/whole/{kind}", whole)
+    app.get("/file/{name}", file)
+    app.get("/file-after/{ms}", file_after)
+    app.use_before(guard)
+    app.use_before(second)
     let later = app.later(delayed)
+    let file_later = app.later(file_now)
     app.use_after(paura.compress)
-    (move app, State { items: items.clone(), doc: paura.Doc.new(), later })
+    app.use_after(mark)
+    (move app, State { items: items.clone(), doc: paura.Doc.new(), later, file_later, dir: dir.clone() })
 }

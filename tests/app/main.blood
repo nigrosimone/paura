@@ -27,6 +27,7 @@ pub fn main() {
         if std.sys.Env.var("PAURA_GATHER") is .Some(_) { set.gather = false }
         if std.sys.Env.var("PAURA_RING") is .Some(_) { set.ring_from = 0 }
         let items = load(std.sys.Env.var("DATASET_PATH") ?? "/data/dataset.json")
-        paura.run(set) { build(items) }
+        let dir = std.sys.Env.var("FILES") ?? "."
+        paura.run(set) { build(items, dir) }
     }
 }

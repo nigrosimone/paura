@@ -24,9 +24,24 @@ priv fn visits(mut c: paura.Ctx, mut s: State) {
 }
 
 priv fn user(mut c: paura.Ctx, mut _s: State) {
-    let .Some(id) = c.param_int(0) else { c.status(404); return }
+    let .Some(id) = c.param_int(0) else { c.respond(404, [], .Text("no such user")); return }
     c.write("user ")
     c.write_int(id)
+}
+
+/// `/search?q=two%20words`
+priv fn search(mut c: paura.Ctx, mut _s: State) {
+    let q = c.query_text("q") ?? ""
+    c.respond(200, [("Cache-Control", "no-store")], .Html("<p>${q.len} bytes</p>"))
+}
+
+priv fn page(mut c: paura.Ctx, mut _s: State) { c.respond(200, [], .File("public", c.param_text(0) ?? "")) }
+
+/// Runs before the handlers. The answer is this one when it returns false.
+priv fn key(mut c: paura.Ctx, mut _s: State) -> bool {
+    if c.header("x-key") is .Some(_) { return true }
+    c.respond(401, [], .Text("no key"))
+    false
 }
 
 priv fn build() -> (paura.App<State>, State) {
@@ -34,6 +49,9 @@ priv fn build() -> (paura.App<State>, State) {
     app.get("/", index)
     app.get("/visits", visits)
     app.get("/users/{id}", user)
+    app.get("/search", search)
+    app.get("/pages/{name}", page)
+    app.use_before(key)
     app.use_after(paura.compress)
     (move app, State { visits: 0 })
 }
@@ -65,14 +83,18 @@ It needs Blood 0.0.28, and OpenSSL 3 with its headers.
 
 ## What it does
 
-- Routes with parameters, functions before and after the handlers, and a state for each worker.
+- Routes with parameters, and a state for each worker.
+- Middleware for all the routes, in order: `app.use_before` can stop a request with its own answer, `app.use_after` can change what the handler wrote.
+- The request: headers, parameters of the path and of the query, the body as bytes, JSON or a form.
+- The answer in one call, with status, headers and body: `c.respond(201, [("Location", "/users/7")], .Text("made"))`, or `c.respond_json`. Or in pieces, with `c.status`, `c.set_header` and `c.write`.
+- Files as a body: `.File(directory, name)`. A long one is sent in parts, and the memory does not grow with its size. There are no ranges and no `ETag`.
 - JSON: `c.json(x)` writes a struct that derives `paura.ToJson`, `c.read_json` and `c.write_json` work on a document of any shape.
 - gzip and brotli, with `app.use_after(paura.compress)`.
 - TLS 1.2 and 1.3 with OpenSSL. Set `tls_port`, `cert` and `key`. The kernel encrypts when its `tls` module is loaded.
 - Delayed answers, with `c.wait`, that do not block the worker.
 - Requests in a pipeline, chunked bodies, `Expect: 100-continue`, limits on the body and on idle connections.
 
-There is no HTTP/2, no WebSocket, no static files and no streaming: a request is read all before the handler, and the answer is sent all after it.
+There is no HTTP/2 and no WebSocket. A request is read all before the handler, and only a file is sent in parts.
 
 ## How it works
 
