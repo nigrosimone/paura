@@ -58,6 +58,15 @@ def calm(cs, secs):
 cs = [conn() for _ in range(64)]
 for c in cs: c.sendall(ask(1)); answer(c, 1)
 first = spread(); check("64 connections, all workers", sum(first) == 64 and len(first) == N, first)
+# The first measure of a load is too low to trust: nothing moves in the first 50 ms and some.
+for _n in range(5):
+    time.sleep(0.5); was = spread(); t0 = time.time()
+    while time.time() - t0 < 0.08:
+        for c in cs: c.sendall(ask(1))
+        for c in cs: answer(c, 1)
+    now = spread()
+    if time.time() - t0 < 0.1: break  # else the machine was too slow to tell
+check("a load begins: nobody moves yet", now == was, now)
 done, bad = calm(cs, 4); now = spread()
 check("calm: all answers", bad == 0, f"{done} requests"); check("calm: one worker has them", now[0] >= 62 and sum(now) == 64, now)
 # A file on its way stays with its worker, and the connection moves after it.

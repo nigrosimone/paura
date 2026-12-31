@@ -9,10 +9,16 @@ namespace paura
 priv const WINDOW: i64 = 50_000_000
 priv const QUIET: i64 = 200_000_000
 /// Loads, in thousandths of a CPU: no worker is filled past FULL, and above HIGH it asks for help.
+/// FULL is low enough that a load can double before the workers that have it are too few.
 /// A move of less than STEP is not worth it, unless it is all there is.
-priv const FULL: u64 = 780
-priv const HIGH: u64 = 930
+priv const FULL: u64 = 450
+priv const HIGH: u64 = 600
 priv const STEP: u64 = 100
+/// Measures without growth before a worker gives its connections away. The first one of a load
+/// that begins is too low, and those who trust it fill a worker with more than it can do.
+priv const CALM: u64 = 2
+/// Looks for a place when other workers are quicker to take the room.
+priv const TRIES: u64 = 8
 /// Connections that move in one turn. A message takes 253 descriptors at most.
 priv const CHUNK: u64 = 250
 /// Words between two loads, so that they are on cache lines of their own.
