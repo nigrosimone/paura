@@ -3,5 +3,5 @@ Package {
     name: "server"
     version: "0.1.0"
     entry: "server.main"
-    deps: [Dep { name: "paura", caps: [.Clock, .Net, .Process], allow_ffi: true }]
+    deps: [Dep { name: "paura", caps: [.Clock, .Net, .Process, .Scheduler, .Stdio], allow_ffi: true }]
 }

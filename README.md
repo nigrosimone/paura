@@ -55,7 +55,7 @@ Package {
     deps: [Dep {
         name: "paura"
         source: .Git { url: "https://github.com/nigrosimone/paura.git", rev: "COMMIT" }
-        caps: [.Clock, .Net, .Process]
+        caps: [.Clock, .Net, .Process, .Scheduler, .Stdio]
         allow_ffi: true
     }]
 }
