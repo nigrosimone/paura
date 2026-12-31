@@ -1,0 +1,800 @@
+/// A worker: one thread, its own listener, its own epoll loop. Only the board is shared.
+///
+/// A turn takes the ready sockets in the order of the CPU their peer sends from (SO_INCOMING_CPU),
+/// so a peer with many connections gets its replies one after the other and wakes up once. They are
+/// served in small batches: the handlers run first, then the sends.
+namespace paura
+
+priv const RECV: u64 = 65_536
+priv const MAX_EVENTS: u64 = 512
+priv const LISTEN: u32 = 0xffff_ffff
+priv const TICK: u32 = 0xffff_fffe
+priv const STOP: u32 = 0xffff_fffd
+priv const SECURE: u32 = 0xffff_fffc
+priv const BELL: u32 = 0xffff_fffb
+/// Reads of a connection between two looks at its peer's CPU. The first is at [[FIRST_LOOK]].
+priv const LOOK_MASK: u16 = 1023
+/// Short connections are grouped too: a look costs far less than the wake-ups it saves.
+priv const FIRST_LOOK: u16 = 1
+/// A batch is half of the turn at most: with all of it held, the peers and this worker would wait
+/// for each other.
+priv const MAX_BATCH: u64 = 16
+
+/// One row for each connection, used again when it ends. An idle one owns no buffer.
+priv struct Conn {
+    fd: i32 = -1i32,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+    /// Bytes in `rx`.
+    have: u32 = 0,
+    /// Bytes `rx` needs before another look at it is worth it.
+    need: u32 = 0,
+    /// Bytes of `tx` that are sent.
+    sent: u32 = 0,
+    /// A chunked body's walk, kept between reads.
+    mark: u32 = 0,
+    size: u32 = 0,
+    peer: u16 = 0,
+    reads: u16 = 0,
+    open: bool = false,
+    shut: bool = false,
+    told: bool = false,
+    idle: u8 = 0,
+    /// An answer waits for its time. `ready` when there is something to read after it.
+    waiting: bool = false,
+    ready: bool = false,
+    /// Changes when the row goes to another connection.
+    turn: u32 = 0,
+    /// OpenSSL's side of a TLS connection, or 0. `broken` when it must not be used any more.
+    ssl: u64 = 0,
+    shaking: bool = false,
+    /// The kernel makes its records, so answers go out like plain ones.
+    kernel: bool = false,
+    by_record: bool = false,
+    broken: bool = false,
+}
+
+priv fn Conn.new() -> Conn { Conn { rx: [], tx: [] } }
+
+@derive(Copy)
+priv struct Held { i: u32, from: u32, to: u32, shut: bool }
+
+priv struct Worker {
+    ep: i32,
+    lfd: i32,
+    /// The TLS listener and its context.
+    sfd: i32,
+    tls: u64,
+    /// Some of `held` goes out over TLS.
+    secure: bool,
+    max_body: u64,
+    idle_ticks: u8,
+    c: Ctx,
+    conns: Vec<Conn>,
+    /// Rows without a connection, and how many have one.
+    free: Vec<u32>,
+    count: u64,
+    held: [Held; 16],
+    nheld: u64,
+    ring: Ring,
+    ring_from: u64,
+    turn: u32,
+    ticks: u64,
+    waits: Waits,
+    me: u64,
+    /// When the measure of the load began, and the CPU time of this thread then.
+    since: i64,
+    spent: i64,
+    /// Who gets the next `give` connections, looked for below row `give_at`.
+    heir: u64,
+    give: u64,
+    give_at: u64,
+    /// Descriptors that still have to go to the heir, and connections whose descriptors come later.
+    sent_off: Vec<i32>,
+    parcels: Vec<Parcel>,
+}
+
+priv fn Worker.row(mut w: Worker) -> u64 {
+    w.count += 1
+    if (try w.free.pop()) is .Ok(i) { return i.to_u64() }
+    w.conns.push(Conn.new())
+    w.conns.len() - 1
+}
+
+/// Takes the connection out of its row.
+priv fn Worker.leave_row(mut w: Worker, i: u64) -> Conn {
+    let next = Conn.new()
+    next.turn = w.conns[i].turn.wrapping_add(1u32)
+    w.count -= 1
+    w.free.push(i.to_u32())
+    std.mem.replace(mut w.conns[i], move next)
+}
+
+priv fn Worker.set_date(mut w: Worker) needs { Kernel } {
+    let ts: [i64; 2] = [0; 2]
+    let _ = Kernel.clock_gettime(0, mut ts)
+    w.c.head_lens = write_heads(mut w.c.heads, ts[0].to_u64())
+}
+
+priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { Kernel } {
+    if !w.conns[i].open { return }
+    if w.conns[i].ssl != 0 { w.end_session(i) }
+    let c = w.leave_row(i)
+    let _ = Kernel.close(c.fd)
+}
+
+/// Takes the connections that wait. The listener is level-triggered: after one that came alone
+/// there is no second call just to be told so.
+@inline(never)
+priv fn Worker.accept(mut w: Worker, from: i32) needs { Kernel } {
+    for _n in 0u64..256u64 {
+        let fd = try { Kernel.accept4(from, 0, 0, NONBLOCK)? } catch { std.os.Errno { .. } => return }
+        let i = w.row()
+        w.conns[i].open = true
+        w.conns[i].fd = fd
+        if from == w.sfd {
+            w.conns[i].ssl = open_session(w.tls, fd)
+            w.conns[i].shaking = true
+            if w.conns[i].ssl == 0 { w.drop_conn(i); continue }
+        }
+        try { watch(w.ep, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, i.to_u32())? } catch {
+            std.os.Errno { .. } => w.drop_conn(i),
+        }
+    }
+}
+
+@inline(always)
+priv fn Worker.giving(w: Worker) -> bool { w.give != 0 || !w.sent_off.is_empty() }
+
+/// Starts the measure of the load again.
+priv fn Worker.measure(mut w: Worker) needs { Kernel } {
+    w.since = monotonic()
+    w.spent = clock_ns(3)
+}
+
+/// Measures the load, and decides who should have this worker's connections.
+@inline(never) @overflow(wrap)
+priv fn Worker.weigh(mut w: Worker, b: Board) needs { Kernel } {
+    let (since, spent) = (w.since, w.spent)
+    w.measure()
+    let wall = w.since - since
+    let load = if w.count == 0 { 0 } else { ((w.spent - spent) * 1000 / most_i64(wall, 1)).to_u64() }
+    b.load[w.me * STRIDE].store(load, std.sync.Ordering.Relaxed)
+    if wall > QUIET || w.giving() || w.count == 0 { return }
+    if load < FULL {
+        let .Some(to) = find_busier(b, w.me, load) else { return }
+        let part = least(load, FULL - least(load_of(b, to), FULL))
+        if !reserve_load(b, to, part, FULL) { return }
+        b.load[w.me * STRIDE].store(load - part, std.sync.Ordering.Relaxed)
+        w.heir = to
+        w.give = if part == load { w.count } else { most(w.count * part / load, 1) }
+    } else if load >= HIGH && w.count > 1 {
+        let to = find_idler(b, w.me)
+        let room = load_of(b, to)
+        if room + 2 * STEP > load { return }
+        let part = (load - room) / 2
+        if !reserve_load(b, to, part, HIGH) { return }
+        w.heir = to
+        w.give = most(w.count * part / load, 1)
+    }
+    w.give_at = w.conns.len()
+}
+
+/// Sends the next connections to their new worker. One that waits for its answer, or for its
+/// handshake, stays.
+@inline(never)
+priv fn Worker.hand_over(mut w: Worker, b: Board, inbox: Vec<std.sync.Channel<Parcel>>) needs { Kernel } {
+    if w.sent_off.is_empty() {
+        let some: Vec<Conn> = []
+        while w.give != 0 && w.give_at != 0 && some.len() < CHUNK {
+            w.give_at -= 1
+            let i = w.give_at
+            if !w.conns[i].open || w.conns[i].waiting || w.conns[i].shaking { continue }
+            unwatch(w.ep, w.conns[i].fd)
+            w.sent_off.push(w.conns[i].fd)
+            some.push(w.leave_row(i))
+            w.give -= 1
+        }
+        if w.give_at == 0 { w.give = 0 }
+        if !some.is_empty() { let _ = inbox[w.heir].send(Parcel { from: w.me, conns: move some }) }
+    }
+    if !w.sent_off.is_empty() {
+        // Without room the descriptors go in a later turn. The rest has gone already.
+        if !send_fds(b.mail[w.heir * 2 + 1], w.me, w.sent_off) { return }
+        for fd in w.sent_off { let _ = Kernel.close(fd) }
+        w.sent_off = []
+    }
+    if w.give == 0 { w.measure() }
+    // The waits of closed connections still name their rows.
+    if w.count == 0 && w.waits.n == 0 { w.conns = []; w.free = [] }
+}
+
+/// Takes the connections that another worker sent, one message in each turn. What they got on the
+/// way comes back as an event when the socket is watched.
+@inline(never)
+priv fn Worker.take_over(mut w: Worker, b: Board, inbox: Vec<std.sync.Channel<Parcel>>) needs { Kernel } {
+    let fds: Vec<i32> = []
+    let .Some(from) = take_fds(b.mail[w.me * 2], mut fds) else { return }
+    // Their rows were sent before the message, maybe among those of other workers.
+    let at = 0u64
+    loop {
+        while at < w.parcels.len() && w.parcels[at].from != from { at += 1 }
+        if at < w.parcels.len() { break }
+        let .Ok(p) = inbox[w.me].try_recv() else { return }
+        w.parcels.push(move p)
+    }
+    let p = w.parcels.remove(at) catch { _ => return }
+    let k = 0u64
+    for c in move p.conns {
+        let i = w.row()
+        let turn = w.conns[i].turn
+        w.conns[i] = move c
+        w.conns[i].turn = turn
+        w.conns[i].fd = fds[k]
+        k += 1
+        if w.conns[i].ssl != 0 { renumber_session(w.conns[i].ssl, w.conns[i].fd) }
+        try { watch(w.ep, w.conns[i].fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, i.to_u32())? } catch {
+            std.os.Errno { .. } => w.drop_conn(i),
+        }
+    }
+    // The load that came with them is on the board already: measure it from here.
+    w.measure()
+}
+
+/// Sends `out[from..to]`. What the socket does not take stays with the connection.
+@inline(always)
+priv fn Worker.send(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs { Kernel } {
+    let n = try { Kernel.send(w.conns[i].fd, w.c.out.view_of()[from..to], MSG_NOSIGNAL)?.to_u64() } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { w.drop_conn(i); return },
+    }
+    if n == to - from && !shut { return }
+    w.send_rest(i, from + n, to, shut)
+}
+
+@inline(never)
+priv fn Worker.send_rest(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs { Kernel } {
+    if from < to {
+        let rest: Vec<u8> = Vec.with_capacity_u8(to - from)
+        rest.push_bytes(w.c.out.view_of()[from..to])
+        w.conns[i].tx = move rest
+        w.conns[i].sent = 0
+        w.conns[i].shut = shut
+        // The edge may have come between the send and here.
+        w.drain(i)
+        return
+    }
+    if shut { w.drop_conn(i) }
+}
+
+/// Sends what the connection still holds.
+@inline(never)
+priv fn Worker.drain(mut w: Worker, i: u64) needs { Kernel } {
+    while w.conns[i].sent.to_u64() < w.conns[i].tx.len() {
+        let from = w.conns[i].sent.to_u64()
+        if w.conns[i].ssl != 0 && !w.conns[i].kernel {
+            let r = write_session(w.conns[i].ssl, w.conns[i].tx, from, w.conns[i].tx.len())
+            if !r.1 { w.conns[i].broken = true; w.drop_conn(i); return }
+            w.conns[i].sent = r.0.to_u32()
+            if r.0 == w.conns[i].tx.len() { break }
+            return
+        }
+        let n = try { Kernel.send(w.conns[i].fd, w.conns[i].tx.view_of()[from..w.conns[i].tx.len()], MSG_NOSIGNAL)?.to_u64() } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { return } else { w.drop_conn(i); return },
+        }
+        w.conns[i].sent = (from + n).to_u32()
+    }
+    w.conns[i].tx = []
+    w.conns[i].sent = 0
+    if w.conns[i].shut { w.drop_conn(i) }
+}
+
+@inline(always)
+priv fn Worker.flush(mut w: Worker) needs { Kernel } {
+    if w.secure {
+        w.secure = false
+        for k in 0..w.nheld {
+            let x = w.held[k]
+            if w.conns[x.i.to_u64()].ssl != 0 && !w.conns[x.i.to_u64()].kernel { w.send_tls(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) } else { w.send(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) }
+        }
+    } else if w.ring.on && w.nheld >= w.ring_from { w.flush_ring() }
+    else {
+        for k in 0..w.nheld {
+            let x = w.held[k]
+            w.send(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut)
+        }
+    }
+    w.nheld = 0
+    w.c.at = 0
+}
+
+/// Sends the held output in one call.
+@inline(always) @overflow(wrap)
+priv fn Worker.flush_ring(mut w: Worker) needs { Kernel } {
+    let n = w.nheld
+    let took = 0u64
+    let base = Kernel.address(mut w.c.out, 1, 0)
+    for k in 0..n {
+        let x = w.held[k]
+        ring_push(mut w.ring, w.conns[x.i.to_u64()].fd, base + x.from.to_u64(), (x.to - x.from).to_u64(), k, w.conns[x.i.to_u64()].kernel)
+    }
+    took = ring_submit(mut w.ring, n, w.c.out)
+    loop {
+        let .Some(x) = ring_next(mut w.ring) else { break }
+        w.settle(x.0, x.1)
+    }
+    for k in 0..took { if w.held[k].shut { w.drop_conn(w.held[k].i.to_u64()) } }
+    if took < n {
+        // The ring failed: what it did not take goes out the other way, and so does the rest.
+        w.ring.on = false
+        for k in took..n { let x = w.held[k]; w.send(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) }
+    }
+}
+
+/// A send that did not take everything: `res` bytes, or minus an errno.
+@inline(never)
+priv fn Worker.settle(mut w: Worker, k: u64, res: i32) needs { Kernel } {
+    let x = w.held[k]
+    if res < 0i32 && res != 0i32 - std.os.EAGAIN && res != 0i32 - std.os.EINTR { w.drop_conn(x.i.to_u64()); return }
+    let took = if res < 0i32 { 0 } else { res.to_u64() }
+    // Closed by send_rest once the last byte is gone.
+    w.held[k].shut = false
+    w.send_rest(x.i.to_u64(), x.from.to_u64() + took, x.to.to_u64(), x.shut)
+}
+
+/// Parses one request at `at` of `inp[..end]`.
+@inline(always)
+priv fn Worker.parse(mut w: Worker, i: u64, at: u64, end: u64) -> Parsed {
+    w.c.h = Head {}
+    let p = parse_head(w.c.inp, at, end, mut w.c.h)
+    if !(p == Parsed.Done) { return p }
+    if w.c.h.chunked { return w.parse_chunked(i, end) }
+    let n = w.c.h.length
+    if n > w.max_body { return Parsed.Bad(413) }
+    w.c.h.body_end = w.c.h.body + n
+    w.c.h.next = w.c.h.body_end
+    if w.c.h.next > end { w.conns[i].need = (w.c.h.next - at).to_u32(); return Parsed.More }
+    Parsed.Done
+}
+
+@inline(never)
+priv fn Worker.parse_chunked(mut w: Worker, i: u64, end: u64) -> Parsed {
+    let body = w.c.h.body
+    let mark = body + w.conns[i].mark.to_u64()
+    let size = w.conns[i].size.to_u64()
+    let p = walk_chunks(w.c.inp, end, w.max_body, mut mark, mut size, mut w.c.h)
+    if p == Parsed.Done {
+        join_chunks(mut w.c.inp, mut w.c.h)
+        w.conns[i].mark = 0
+        w.conns[i].size = 0
+    } else {
+        w.conns[i].mark = (mark - body).to_u32()
+        w.conns[i].size = size.to_u32()
+    }
+    p
+}
+
+/// Answers the requests in `inp[..end]`, holds the output, and returns how many bytes they took.
+@inline(always)
+priv fn Worker.answer<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, end: u64) -> u64 needs { Kernel } {
+    let at = 0u64
+    let from = 0u64
+    let shut = false
+    while at < end && !shut {
+        let p = w.parse(i, at, end)
+        match p {
+            .Done => {
+                w.c.shut = !w.c.h.keep
+                begin_response(mut w.c)
+                run_app(a, mut w.c, mut s)
+                at = w.c.h.next
+                if w.c.wait_ms > 0i64 {
+                    w.c.at = w.c.from - HEAD_ROOM
+                    w.hold(i, w.c.shut, w.c.h.method == Method.Head)
+                    shut = false
+                    break
+                }
+            },
+            .More => {
+                if w.c.h.expect && !w.conns[i].told { let start = w.go_on(i); if from == 0 { from = start } }
+                break
+            },
+            .Bad(code) => {
+                w.c.h.method = Method.Get
+                w.c.shut = true
+                begin_response(mut w.c)
+                w.c.status(code)
+                w.c.write(reason(code))
+                at = end
+            },
+        }
+        shut = w.c.shut
+        let prev = if from == 0 { 0 } else { w.c.from - HEAD_ROOM }
+        let start = finish_response(mut w.c, prev)
+        if from == 0 { from = start }
+    }
+    if from != 0 {
+        if w.conns[i].ssl != 0 && !w.conns[i].kernel { w.secure = true }
+        w.held[w.nheld] = Held { i: i.to_u32(), from: from.to_u32(), to: w.c.at.to_u32(), shut }
+        w.nheld += 1
+    }
+    at
+}
+
+/// Puts the connection aside until its answer is due.
+@inline(never) @overflow(wrap)
+priv fn Worker.hold(mut w: Worker, i: u64, close: bool, head: bool) needs { Kernel } {
+    w.conns[i].waiting = true
+    let ms = w.c.wait_ms
+    waits_add(mut w.waits, ms, Wait { due: monotonic() + ms * 1_000_000, arg: w.c.wait_arg, i: i.to_u32(), turn: w.conns[i].turn, run: w.c.wait_run, close, head })
+}
+
+/// Goes on with what the connection has read already, then with its socket.
+@inline(never)
+priv fn Worker.resume<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) needs { Kernel } {
+    w.conns[i].ready = false
+    if w.conns[i].have != 0 { let _ = w.answer_own(a, mut s, i); w.flush() }
+    w.serve_more(a, mut s, i)
+}
+
+/// Finishes the answers whose time has come.
+@inline(never)
+priv fn Worker.wake<S>(mut w: Worker, a: App<S>, mut s: S) needs { Kernel } {
+    let now = monotonic()
+    loop {
+        let .Some(x) = waits_take(mut w.waits, now) else { break }
+        let i = x.i.to_u64()
+        if !w.conns[i].open || w.conns[i].turn != x.turn { continue }
+        w.conns[i].waiting = false
+        w.conns[i].idle = 0
+        w.c.h = Head {}
+        if x.head { w.c.h.method = Method.Head }
+        begin_response(mut w.c)
+        w.c.shut = x.close
+        go_on_app(a, mut w.c, mut s, x.run, x.arg)
+        end_app(a, mut w.c, mut s)
+        if w.c.wait_ms > 0i64 {
+            w.c.at = w.c.from - HEAD_ROOM
+            w.hold(x.i.to_u64(), x.close, x.head)
+            continue
+        }
+        let from = finish_response(mut w.c, 0)
+        if w.conns[i].ssl != 0 && !w.conns[i].kernel { w.secure = true }
+        if !w.conns[i].tx.is_empty() {
+            // The answers before it are still on their way: it goes after them, and the rest later.
+            w.conns[i].tx.push_bytes(w.c.out.view_of()[from..w.c.at])
+            w.conns[i].shut = w.c.shut
+            w.conns[i].ready = true
+            continue
+        }
+        w.held[w.nheld] = Held { i: x.i, from: from.to_u32(), to: w.c.at.to_u32(), shut: w.c.shut }
+        w.nheld += 1
+        let more = w.conns[i].ready || w.conns[i].have != 0
+        if more || w.nheld == MAX_BATCH { w.flush() }
+        if more && w.conns[i].open {
+            if w.conns[i].tx.is_empty() { w.resume(a, mut s, i) } else { w.conns[i].ready = true }
+        }
+    }
+    w.flush()
+}
+
+/// Tells a client that waits for it to send the body, after the answers before it. Returns where
+/// the text begins, which is not 0.
+@inline(never)
+priv fn Worker.go_on(mut w: Worker, i: u64) -> u64 {
+    w.conns[i].told = true
+    if w.c.at == 0 { w.c.at = 16 }
+    let start = w.c.at
+    w.c.write("HTTP/1.1 100 Continue\r\n\r\n")
+    start
+}
+
+/// Reads a ready connection and answers what is whole.
+@inline(always)
+priv fn Worker.serve<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32) needs { Kernel } {
+    if !w.conns[i].open { return }
+    if !w.conns[i].tx.is_empty() {
+        if events & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0 { w.drain(i) }
+        // Nothing is read from a peer that does not take its answers. The read edge is spent, so
+        // the socket is read once the last byte is gone.
+        if !w.conns[i].open || !w.conns[i].tx.is_empty() { return }
+        // No event tells again about requests that OpenSSL or `rx` hold already.
+        if !w.conns[i].waiting && (w.conns[i].ssl != 0 || w.conns[i].ready) { w.resume(a, mut s, i); return }
+    }
+    if w.conns[i].waiting {
+        if events & (EPOLLHUP | EPOLLERR) != 0 { w.drop_conn(i) } else { w.conns[i].ready = true }
+        return
+    }
+    if events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) == 0 && !w.conns[i].shaking { return }
+    w.conns[i].idle = 0
+    if w.conns[i].ssl != 0 { w.serve_tls(a, mut s, i, events); return }
+    if w.conns[i].have != 0 { w.serve_own(a, mut s, i, events); return }
+    let n = try { Kernel.recv(w.conns[i].fd, mut w.c.inp.slice_mut(0, RECV), 0)?.to_u64() } catch {
+        std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { w.drop_conn(i) }; return },
+    }
+    if n == 0 { w.drop_conn(i); return }
+    w.look(i)
+    let used = w.answer(a, mut s, i, n)
+    if used < n { w.keep_rest(i, used, n) }
+    // A short read took all there was, unless the peer has closed: then the end is still to read.
+    if n == RECV || events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0 { w.serve_more(a, mut s, i) }
+}
+
+@inline(always)
+priv fn Worker.look(mut w: Worker, i: u64) needs { Kernel } {
+    w.conns[i].reads = (w.conns[i].reads + 1u16) & LOOK_MASK
+    if w.conns[i].reads == FIRST_LOOK { w.conns[i].peer = incoming_cpu(w.conns[i].fd).to_u16() }
+}
+
+/// Copies an incomplete request to the connection.
+@inline(never)
+priv fn Worker.keep_rest(mut w: Worker, i: u64, from: u64, to: u64) {
+    let n = to - from
+    let room = most(most(n * 2, 1024), w.conns[i].need.to_u64()) + PAD
+    let own: Vec<u8> = Vec.zeroed_u8(room)
+    let _ = std.slice.copy_bytes(mut own.slice_mut(0, n), w.c.inp.view_of()[from..to])
+    w.conns[i].rx = move own
+    w.conns[i].have = n.to_u32()
+}
+
+/// Reads on until the socket is empty or the peer is gone. The held output goes first.
+@inline(never)
+priv fn Worker.serve_more<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) needs { Kernel } {
+    w.flush()
+    if w.conns[i].ssl != 0 { w.serve_tls(a, mut s, i, EPOLLRDHUP); return }
+    while w.conns[i].open && w.conns[i].tx.is_empty() {
+        if w.conns[i].waiting { w.conns[i].ready = true; return }
+        if w.conns[i].have != 0 {
+            if !w.read_own(a, mut s, i) { return }
+        } else {
+            let n = try { Kernel.recv(w.conns[i].fd, mut w.c.inp.slice_mut(0, RECV), 0)?.to_u64() } catch {
+                std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { w.drop_conn(i) }; return },
+            }
+            if n == 0 { w.drop_conn(i); return }
+            let used = w.answer(a, mut s, i, n)
+            if used < n { w.keep_rest(i, used, n) }
+        }
+        w.flush()
+    }
+}
+
+@inline(never)
+priv fn Worker.serve_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32) needs { Kernel } {
+    w.flush()
+    let _ = w.read_own(a, mut s, i)
+    w.serve_more(a, mut s, i)
+}
+
+/// Makes room in the connection's own buffer for what it needs, and returns the end of it.
+priv fn Worker.room_own(mut w: Worker, i: u64) -> u64 {
+    let have = w.conns[i].have.to_u64()
+    let need = w.conns[i].need.to_u64()
+    let room = w.conns[i].rx.len() - PAD
+    if room - have < 1024 || room < need { w.conns[i].rx.resize_u8(most(most(room * 2, need), have + 4096) + PAD, 0u8) }
+    w.conns[i].rx.len() - PAD
+}
+
+/// Reads into the connection's own buffer and answers from it. False when there was nothing to read.
+priv fn Worker.read_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) -> bool needs { Kernel } {
+    let have = w.conns[i].have.to_u64()
+    let need = w.conns[i].need.to_u64()
+    let end = w.room_own(i)
+    let n = try { Kernel.recv(w.conns[i].fd, mut w.conns[i].rx.slice_mut(have, end), 0)?.to_u64() } catch {
+        std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { w.drop_conn(i) }; return false },
+    }
+    if n == 0 { w.drop_conn(i); return false }
+    let now = have + n
+    w.conns[i].have = now.to_u32()
+    if now < need { return true }
+    w.answer_own(a, mut s, i)
+}
+
+/// Answers what is whole in the connection's own buffer.
+priv fn Worker.answer_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) -> bool needs { Kernel } {
+    let now = w.conns[i].have.to_u64()
+    let own = std.mem.replace(mut w.conns[i].rx, [])
+    let shared = std.mem.replace(mut w.c.inp, move own)
+    let used = w.answer(a, mut s, i, now)
+    let mine = std.mem.replace(mut w.c.inp, move shared)
+    if used == 0 { w.conns[i].rx = move mine; return true }
+    w.conns[i].have = 0
+    w.conns[i].need = 0
+    w.conns[i].told = false
+    if used < now {
+        let left = now - used
+        std.slice.copy_within(mut mine, 0, used, left)
+        w.conns[i].rx = move mine
+        w.conns[i].have = left.to_u32()
+    }
+    true
+}
+
+/// A step of the handshake. True once it is done.
+@inline(never)
+priv fn Worker.shake(mut w: Worker, i: u64) -> bool needs { Kernel } {
+    let r = Kernel.ssl_do_handshake(w.conns[i].ssl)
+    if r == 1i32 {
+        w.conns[i].shaking = false
+        w.conns[i].kernel = kernel_sends(w.conns[i].ssl)
+        w.conns[i].by_record = kernel_reads(w.conns[i].ssl)
+        return true
+    }
+    let e = Kernel.ssl_get_error(w.conns[i].ssl, r)
+    if e == SSL_WANT_READ || e == SSL_WANT_WRITE {
+        // The kernel has the keys to send by now. OpenSSL opens records at a lower cost, so the
+        // others stay with it.
+        if kernel_sends(w.conns[i].ssl) { let _ = Kernel.ssl_clear_options(w.conns[i].ssl, 1u64 << 3) }
+        return false
+    }
+    w.conns[i].broken = true
+    w.drop_conn(i)
+    false
+}
+
+/// Ends the session before the socket closes, and says so to a peer that may still listen.
+@inline(never)
+priv fn Worker.end_session(mut w: Worker, i: u64) needs { Kernel } {
+    let ssl = w.conns[i].ssl
+    if !w.conns[i].broken && !w.conns[i].shaking && w.conns[i].tx.is_empty() { let _ = Kernel.ssl_shutdown(ssl) }
+    Kernel.ssl_free(ssl)
+    Kernel.err_clear_error()
+}
+
+/// Sends `out[from..to]` as records. What the socket does not take stays with the connection.
+@inline(never)
+priv fn Worker.send_tls(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs { Kernel } {
+    let r = write_session(w.conns[i].ssl, w.c.out, from, to)
+    if !r.1 { w.conns[i].broken = true; w.drop_conn(i); return }
+    if r.0 == to && !shut { return }
+    w.send_rest(i, r.0, to, shut)
+}
+
+/// Reads a TLS connection until nothing is left, and answers what is whole. As in plain
+/// connections, what the last read brought is held, not sent.
+priv fn Worker.serve_tls<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32) needs { Kernel } {
+    if w.conns[i].shaking && !w.shake(i) { return }
+    w.look(i)
+    let last = events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0
+    loop {
+        if !w.conns[i].open || !w.conns[i].tx.is_empty() { return }
+        if w.conns[i].waiting { w.conns[i].ready = true; return }
+        let r = (0u64, DRY)
+        if w.conns[i].have == 0 {
+            r = read_session(w.conns[i].ssl, mut w.c.inp, 0, RECV, w.conns[i].by_record)
+            if r.0 != 0 {
+                let used = w.answer(a, mut s, i, r.0)
+                if used < r.0 { w.keep_rest(i, used, r.0) }
+            }
+        } else {
+            w.flush()
+            if !w.conns[i].open || !w.conns[i].tx.is_empty() { return }
+            let end = w.room_own(i)
+            let have = w.conns[i].have.to_u64()
+            r = read_session(w.conns[i].ssl, mut w.conns[i].rx, have, end, w.conns[i].by_record)
+            w.conns[i].have = (have + r.0).to_u32()
+            if r.0 != 0 && w.conns[i].have >= w.conns[i].need { let _ = w.answer_own(a, mut s, i) }
+        }
+        if w.conns[i].open && w.conns[i].kernel && Kernel.ssl_get_key_update_type(w.conns[i].ssl) >= 0i32 {
+            w.flush()
+            if w.conns[i].open && !renew_keys(w.conns[i].ssl, w.c.out) { w.drop_conn(i); return }
+        }
+        if r.1 >= ENDED {
+            w.flush()
+            if !w.conns[i].open { return }
+            if r.1 == BROKEN { w.conns[i].broken = true; w.drop_conn(i); return }
+            // It may still read: an answer that waits, or that is not all sent, goes first.
+            if w.conns[i].waiting { w.conns[i].ready = true } else if !w.conns[i].tx.is_empty() { w.conns[i].shut = true } else { w.drop_conn(i) }
+            return
+        }
+        if r.1 == DRY && (!last || r.0 == 0) { return }
+        w.flush()
+    }
+}
+
+/// Once a second: the date, and the connections that have been quiet for too long.
+@inline(never)
+priv fn Worker.tick(mut w: Worker, tfd: i32) needs { Kernel } {
+    let b: [u8; 8] = [0; 8]
+    let _ = try { Kernel.read(tfd, mut b)? } catch { std.os.Errno { .. } => 0 }
+    w.set_date()
+    w.ticks += 1
+    if w.ticks % 5 != 0 { return }
+    for i in 0..w.conns.len() {
+        if !w.conns[i].open || w.conns[i].waiting { continue }
+        if w.conns[i].idle >= w.idle_ticks { w.drop_conn(i) } else { w.conns[i].idle = w.conns[i].idle + 1u8 }
+    }
+}
+
+/// Sorts a short list, or leaves it to the library.
+@inline(always) @overflow(wrap)
+priv fn sort_turn(mut v: [u64], n: u64) {
+    if n > 24 { std.slice.sort_u64(mut v[0..n]); return }
+    for i in 1..n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x { v[j] = v[j - 1]; j -= 1 }
+        v[j] = x
+    }
+}
+
+/// Waits for events, but not past `due`.
+@inline(never) @overflow(wrap)
+priv fn wait_until(ep: i32, mut events: [u32], due: i64) -> i32 needs { Kernel } fails { std.os.Errno } {
+    let left = due - monotonic()
+    if left < 0 { left = 0 }
+    let limit: [i64; 2] = [left / 1_000_000_000, left % 1_000_000_000]
+    Kernel.epoll_pwait2(ep, mut events, MAX_EVENTS.to_i32(), limit, 0)?
+}
+
+priv fn serve_loop<S>(settings: Settings, tls: u64, b: Board, inbox: Vec<std.sync.Channel<Parcel>>, me: u64, a: App<S>, mut s: S) needs { Kernel } fails { std.os.Errno } {
+    let lfd = open_listener(settings.port, settings.backlog)?
+    let ep = Kernel.epoll_create1(0x80000)?
+    watch(ep, lfd, EPOLLIN, LISTEN)?
+    let sfd = -1i32
+    if tls != 0 {
+        sfd = open_listener(settings.tls_port, settings.backlog)?
+        watch(ep, sfd, EPOLLIN, SECURE)?
+    }
+    let tfd = Kernel.timerfd_create(1, NONBLOCK)?
+    let every: [i64; 4] = [1, 0, 1, 0]
+    let _ = Kernel.timerfd_settime(tfd, 0, every, 0)?
+    watch(ep, tfd, EPOLLIN, TICK)?
+    // SIGINT and SIGTERM end the loop between two turns.
+    let set: [u64; 16] = [0; 16]
+    set[0] = STOPS
+    watch(ep, Kernel.signalfd(-1, set, NONBLOCK)?, EPOLLIN, STOP)?
+    watch(ep, b.mail[me * 2], EPOLLIN, BELL)?
+    let gather = settings.gather && b.n > 1
+    let batch = least(most(settings.batch, 1), MAX_BATCH)
+    let w = Worker {
+        ep, lfd, sfd, tls, secure: false, max_body: settings.max_body, idle_ticks: least(most(settings.idle_seconds / 5, 1), 250).to_u8(),
+        c: Ctx { inp: Vec.zeroed_u8(RECV + PAD), out: Vec.zeroed_u8(262_144), extra: [] },
+        conns: [], free: [], count: 0, held: [Held { i: 0, from: 0, to: 0, shut: false }; 16], nheld: 0,
+        ring: if settings.ring_from == 0 { no_ring() } else { open_ring() }, ring_from: most(settings.ring_from, 1), turn: 0, ticks: 0, waits: new_waits(),
+        me, since: monotonic(), spent: clock_ns(3), heir: 0, give: 0, give_at: 0, sent_off: [], parcels: [],
+    }
+    w.set_date()
+    let events: Vec<u32> = Vec.filled(MAX_EVENTS * EVENT_WORDS, 0u32)
+    let ready: Vec<u64> = Vec.filled(MAX_EVENTS, 0u64)
+    while true {
+        let due = waits_next(w.waits)
+        let n = try { (if due == 0 || w.giving() { Kernel.epoll_wait(ep, mut events, MAX_EVENTS.to_i32(), if w.giving() { 0 } else { -1 })? } else { wait_until(ep, mut events, due)? }).to_u64() } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail std.os.Errno { code } },
+        }
+        let count = 0u64
+        let (listen, secure, tick, bell) = (false, false, false, false)
+        w.turn = w.turn.wrapping_add(17u32)
+        for k in 0..n {
+            let ev = events[k * EVENT_WORDS]
+            let i = events[k * EVENT_WORDS + 1]
+            if i >= BELL {
+                if i == LISTEN { listen = true } else if i == SECURE { secure = true } else if i == TICK { tick = true } else if i == BELL { bell = true } else { return }
+                continue
+            }
+            // Peer's CPU, then row. The group that goes first changes from turn to turn.
+            let group = (w.conns[i.to_u64()].peer.to_u32() + w.turn) & 1023
+            ready[count] = (group.to_u64() << 48) | (i.to_u64() << 16) | (ev & 0xffff).to_u64()
+            count += 1
+        }
+        if count > 2 && settings.group_peers { sort_turn(mut ready, count) }
+        let part = if count < 4 { 1 } else { least(count / 2, batch) }
+        let k = 0u64
+        while k < count {
+            let to = least(k + part, count)
+            while k < to {
+                let x = ready[k]
+                w.serve(a, mut s, (x >> 16) & 0xffff_ffff, (x & 0xffff).to_u32())
+                k += 1
+            }
+            w.flush()
+        }
+        if w.waits.n != 0 { w.wake(a, mut s) }
+        if tick { w.tick(tfd) }
+        if listen { w.accept(lfd) }
+        if secure { w.accept(sfd) }
+        if gather {
+            if bell { w.take_over(b, inbox) }
+            if clock_ns(6) - w.since >= WINDOW { w.weigh(b) }
+            if w.giving() { w.hand_over(b, inbox) }
+        }
+    }
+}

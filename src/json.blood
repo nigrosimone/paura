@@ -1,0 +1,169 @@
+/// Typed values written as JSON, straight into the response.
+namespace paura
+
+/// A type written as JSON. `@derive(paura.ToJson)` implements it for a struct: an object with the
+/// fields in their order, under their names or the name given by `@paura.ToJson(name: "..")`.
+@deriver(derive_json, attrs: ToJson.Attrs, uses: [put_text])
+pub trait ToJson {
+    /// No less than the bytes `json_put` writes.
+    fn json_size(x: Self) -> u64
+    /// Writes `x` at `at` and moves `at` past it. `out` has `json_size` bytes there, and [[PAD]] more.
+    fn json_put(x: Self, mut out: [u8], mut at: u64)
+}
+
+pub struct ToJson.Attrs { pub name: str = "" }
+
+/// Writes the first `n` bytes of a literal padded to 16, 32 or a multiple of 32 bytes.
+@inline(always) @overflow(wrap)
+pub fn put_text(mut out: [u8], mut at: u64, text: str, n: u64) {
+    if text.len == 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(text, 0), mut out, at)
+    } else {
+        let i = 0u64
+        while i < text.len {
+            std.simd.u8x32.store(std.simd.u8x32.load(text, i), mut out, at + i)
+            i += 32
+        }
+    }
+    at += n
+}
+
+priv fn derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        if !(std.meta.def_info(s, s.target).shape is std.meta.DefShape.Struct { .. }) {
+            fail std.meta.Refused { field: "", reason: "`paura.ToJson` is derived for structs" }
+        }
+        let put: std.meta.Def = std.meta.declared_use(s, "paura.put_text")?
+        let tr: std.meta.Def = s.trait_def
+        let b: std.meta.Builder = std.meta.builder(s)
+        let (x, out, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+        let puts: Vec<std.meta.Expr> = []
+        let text: str = "{"
+        // Every literal is written with room for its padding.
+        let fixed = 64u64
+        let size: std.meta.Expr = quote { 0u64 }
+        for f in s.fields() {
+            if f.refined is .Some(_) { fail std.meta.Refused { field: f.name.clone(), reason: "`paura.ToJson` does not take refined fields" } }
+            let name = std.meta.attr_str(f.attrs, "name", "")?
+            if name == "" { name = f.name.clone() }
+            let field: str = f.name.clone()
+            text.push(std.json.encode(name))
+            text.push(":")
+            puts.push(emit_text(mut b, put, text))
+            fixed += text.len()
+            puts.push(quote { $tr.json_put($x.$field, mut $out, mut $at) })
+            size = quote { $size + $tr.json_size($x.$field) }
+            text = ","
+        }
+        if text != "{" { text = "" }
+        text.push("}")
+        puts.push(emit_text(mut b, put, text))
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "json_size", overflow: .Wrap, body: quote { $size + $fixed } },
+            std.meta.ImplFn { name: "json_put", overflow: .Wrap, body: quote { ..$puts; } },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn emit_text(mut b: std.meta.Builder, put: std.meta.Def, text: str) -> std.meta.Expr {
+    let n: u64 = text.len()
+    let padded: str = text.clone()
+    while padded.len() != 16 && padded.len() % 32 != 0 { padded.push(" ") }
+    let (out, at) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    quote { $put(mut $out, mut $at, $padded, $n) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_unsigned(mut out: [u8], mut at: u64, v: u64) {
+    if v < 10 {
+        out[at] = 48u8 + v.to_u8()
+        at += 1
+    } else {
+        at = std.text.write_decimal(mut out, at, v)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_signed(mut out: [u8], mut at: u64, v: i64) {
+    if v < 0i64 {
+        out[at] = '-'
+        at += 1
+        put_unsigned(mut out, mut at, 0u64 - v.to_u64())
+    } else {
+        put_unsigned(mut out, mut at, v.to_u64())
+    }
+}
+
+impl ToJson for i64 {
+    @inline(always) fn json_size(x: i64) -> u64 { 24 }
+    @inline(always) fn json_put(x: i64, mut out: [u8], mut at: u64) { put_signed(mut out, mut at, x) }
+}
+impl ToJson for i32 {
+    @inline(always) fn json_size(x: i32) -> u64 { 24 }
+    @inline(always) fn json_put(x: i32, mut out: [u8], mut at: u64) { put_signed(mut out, mut at, x.to_i64()) }
+}
+impl ToJson for u64 {
+    @inline(always) fn json_size(x: u64) -> u64 { 24 }
+    @inline(always) fn json_put(x: u64, mut out: [u8], mut at: u64) { put_unsigned(mut out, mut at, x) }
+}
+impl ToJson for u32 {
+    @inline(always) fn json_size(x: u32) -> u64 { 24 }
+    @inline(always) fn json_put(x: u32, mut out: [u8], mut at: u64) { put_unsigned(mut out, mut at, x.to_u64()) }
+}
+impl ToJson for f64 {
+    @inline(always) fn json_size(x: f64) -> u64 { 40 }
+    fn json_put(x: f64, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, std.json.encode(x)) }
+}
+impl ToJson for bool {
+    @inline(always) fn json_size(x: bool) -> u64 { 8 }
+    @inline(always) @overflow(wrap)
+    fn json_put(x: bool, mut out: [u8], mut at: u64) {
+        // "true" and "fals", then an "e" that the next byte covers when it is not wanted.
+        std.bytes.store_u32_le_slice(mut out, at, if x { 0x6575_7274u32 } else { 0x736c_6166u32 })
+        out[at + 4] = 'e'
+        at += if x { 4u64 } else { 5u64 }
+    }
+}
+impl ToJson for str {
+    @inline(always) @overflow(wrap) fn json_size(x: str) -> u64 { x.len() * 6 + 2 }
+    @inline(always) fn json_put(x: str, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x) }
+}
+impl<T: ToJson> ToJson for Option<T> {
+    @inline fn json_size(x: Option<T>) -> u64 { match x { .Some(v) => ToJson.json_size(v), .None => 4 } }
+    @inline
+    fn json_put(x: Option<T>, mut out: [u8], mut at: u64) {
+        match x {
+            .Some(v) => ToJson.json_put(v, mut out, mut at),
+            .None => std.json.put(mut out, mut at, "null"),
+        }
+    }
+}
+impl<T: ToJson> ToJson for Vec<T> {
+    @inline fn json_size(x: Vec<T>) -> u64 { ToJson.json_size<[T]>(x) }
+    @inline fn json_put(x: Vec<T>, mut out: [u8], mut at: u64) { ToJson.json_put<[T]>(x, mut out, mut at) }
+}
+impl<T: ToJson> ToJson for [T] {
+    @inline @overflow(wrap)
+    fn json_size(x: [T]) -> u64 {
+        let n = 2 + x.len
+        for v in x { n += ToJson.json_size(v) }
+        n
+    }
+    @inline @overflow(wrap)
+    fn json_put(x: [T], mut out: [u8], mut at: u64) {
+        out[at] = '['
+        // Each item is followed by a comma, and the last one becomes the bracket.
+        let p = at + 1
+        for v in x {
+            ToJson.json_put(v, mut out, mut p)
+            out[p] = ','
+            p += 1
+        }
+        if x.len == 0 { p += 1 }
+        out[p - 1] = ']'
+        at = p
+    }
+}

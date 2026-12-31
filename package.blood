@@ -1,0 +1,12 @@
+/// `paura`: an HTTP/1.1 server framework, one epoll loop per CPU.
+Package {
+    name: "paura"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Net, .Process]
+    ffi: Ffi {
+        symbols: ["recv", "send", "close", "shutdown", "accept4", "socket", "setsockopt", "getsockopt", "bind", "listen", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait2", "socketpair", "sendmsg", "recvmsg", "close_range", "timerfd_create", "timerfd_settime", "read", "clock_gettime", "fork", "waitpid", "prctl", "_exit", "usleep", "sched_getaffinity", "sigprocmask", "sigwait", "kill", "signalfd", "syscall", "memmove",
+            "TLS_server_method", "SSL_CTX_new", "SSL_CTX_ctrl", "SSL_CTX_set_options", "SSL_CTX_set_num_tickets", "SSL_CTX_set_ciphersuites", "SSL_CTX_set_cipher_list", "SSL_CTX_use_certificate_chain_file", "SSL_CTX_use_PrivateKey_file", "SSL_new", "SSL_free", "SSL_set_fd", "SSL_get_rbio", "SSL_get_wbio", "SSL_get_key_update_type", "SSL_clear_options", "OpenSSL_version_num", "BIO_ctrl", "SSL_set_accept_state", "SSL_do_handshake", "SSL_read", "SSL_write", "SSL_get_error", "SSL_has_pending", "SSL_shutdown", "ERR_clear_error", "BIO_number_read"]
+        linux: Link { libs: ["ssl", "crypto"] }
+    }
+}

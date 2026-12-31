@@ -1,0 +1,7 @@
+/// The server for the tests.
+Package {
+    name: "server"
+    version: "0.1.0"
+    entry: "server.main"
+    deps: [Dep { name: "paura", caps: [.Clock, .Net, .Process], allow_ffi: true }]
+}

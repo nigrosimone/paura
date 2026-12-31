@@ -1,0 +1,148 @@
+/// Routes and middleware. `S` is the application's state, one copy in each worker.
+namespace paura
+
+priv struct Route<S> {
+    method: Method,
+    /// Literal text and parameters in turn: `/users/`, `{id}`, `/posts`.
+    parts: Vec<str>,
+    run: fn(mut Ctx, mut S) -> (),
+}
+
+pub struct App<S> {
+    priv routes: Vec<Route<S>>,
+    /// Open addressing over the routes without parameters: route + 1, or 0.
+    priv table: [u16; 1024],
+    priv before: Vec<fn(mut Ctx, mut S) -> bool>,
+    priv after: Vec<fn(mut Ctx, mut S) -> ()>,
+    priv laters: Vec<fn(mut Ctx, mut S, i64) -> ()>,
+}
+
+pub fn App.new<S>() -> App<S> { App { routes: [], table: [0; 1024], before: [], after: [], laters: [] } }
+
+@inline(always) @overflow(wrap)
+priv fn path_hash(b: [u8], from: u64, end: u64, m: Method) -> u64 {
+    let n = end - from
+    let x = n ^ (method_index(m) << 32)
+    if n >= 8 {
+        x = (x ^ b.load_u64_le(from)) * 0x9e37_79b9_7f4a_7c15u64
+        x = (x ^ (x >> 32) ^ b.load_u64_le(end - 8)) * 0x9e37_79b9_7f4a_7c15u64
+    } else {
+        for i in from..end { x = (x ^ b[i].to_u64()) * 0x9e37_79b9_7f4a_7c15u64 }
+    }
+    (x >> 40) & 1023
+}
+
+@inline(always)
+priv fn method_index(m: Method) -> u64 {
+    match m { .Get => 0, .Head => 1, .Post => 2, .Put => 3, .Delete => 4, .Patch => 5, .Options => 6, .Other => 7 }
+}
+
+/// Adds a route. A pattern is a path whose segments may be `{name}`, each of which takes one segment.
+pub fn App.route<S>(mut a: App<S>, method: Method, pattern: str, run: fn(mut Ctx, mut S) -> ()) {
+    let b: [u8] = pattern
+    let parts: Vec<str> = []
+    let from = 0u64
+    for i in 0..b.len {
+        if b[i] == '{' || b[i] == '}' {
+            parts.push(pattern[from..i].clone())
+            from = i + 1
+        }
+    }
+    parts.push(pattern[from..b.len].clone())
+    if parts.len() == 1 {
+        let i = path_hash(b, 0, b.len, method)
+        while a.table[i] != 0u16 { i = (i + 1) & 1023 }
+        a.table[i] = (a.routes.len() + 1).to_u16()
+    }
+    a.routes.push(Route { method, parts, run })
+}
+
+pub fn App.get<S>(mut a: App<S>, pattern: str, run: fn(mut Ctx, mut S) -> ()) { a.route(Method.Get, pattern, run) }
+pub fn App.post<S>(mut a: App<S>, pattern: str, run: fn(mut Ctx, mut S) -> ()) { a.route(Method.Post, pattern, run) }
+
+/// Runs `f` before every handler. When it returns false its response is the answer.
+pub fn App.use_before<S>(mut a: App<S>, f: fn(mut Ctx, mut S) -> bool) { a.before.push(f) }
+/// Runs `f` after every handler, before the head is written.
+pub fn App.use_after<S>(mut a: App<S>, f: fn(mut Ctx, mut S) -> ()) { a.after.push(f) }
+
+/// Names a function that finishes an answer after `Ctx.wait`.
+pub fn App.later<S>(mut a: App<S>, f: fn(mut Ctx, mut S, i64) -> ()) -> Later {
+    a.laters.push(f)
+    Later { i: a.laters.len() - 1 }
+}
+
+/// Matches the parts of a route with parameters, and notes where the parameters are.
+priv fn match_parts(parts: Vec<str>, mut c: Ctx) -> bool {
+    let at = c.h.path
+    let end = c.h.path_end
+    let n = 0u64
+    for i in 0..parts.len() {
+        if i & 1 == 0 {
+            let p: [u8] = parts[i]
+            if end - at < p.len || !std.bytes.eq(c.inp[at..at + p.len], p) { return false }
+            at += p.len
+        } else {
+            let s = at
+            while at < end && c.inp[at] != '/' { at += 1 }
+            if at == s || n == MAX_PARAMS { return false }
+            c.params[n * 2] = s.to_u32()
+            c.params[n * 2 + 1] = at.to_u32()
+            n += 1
+        }
+    }
+    c.nparams = n
+    at == end
+}
+
+/// The route for the request, or the status that says why there is none.
+@inline(always)
+priv fn App.find<S>(a: App<S>, mut c: Ctx) -> Result<u64, u16> {
+    c.nparams = 0
+    let m = if c.h.method == Method.Head { Method.Get } else { c.h.method }
+    let i = path_hash(c.inp, c.h.path, c.h.path_end, m)
+    while a.table[i] != 0u16 {
+        let r = a.table[i].to_u64() - 1
+        if a.routes[r].method == m && std.bytes.eq(a.routes[r].parts[0], c.path()) { return .Ok(r) }
+        i = (i + 1) & 1023
+    }
+    a.find_slow(m, mut c)
+}
+
+@inline(never)
+priv fn App.find_slow<S>(a: App<S>, m: Method, mut c: Ctx) -> Result<u64, u16> {
+    let other = false
+    for r in 0..a.routes.len() {
+        if match_parts(a.routes[r].parts, mut c) {
+            if a.routes[r].method == m { return .Ok(r) }
+            other = true
+        }
+    }
+    .Err(if other { 405 } else { 404 })
+}
+
+/// Writes the body of the answer to the parsed request.
+@inline(always)
+priv fn run_app<S>(a: App<S>, mut c: Ctx, mut s: S) {
+    for f in a.before { if !f(mut c, mut s) { return } }
+    match a.find(mut c) {
+        .Ok(r) => { let f = a.routes[r].run; f(mut c, mut s) },
+        .Err(code) => { c.status(code); c.write(reason(code)) },
+    }
+    end_app(a, mut c, mut s)
+}
+
+/// What comes after a handler: an answer that did wait enough, then the middleware. Nothing yet
+/// when there is a wait.
+@inline(always)
+priv fn end_app<S>(a: App<S>, mut c: Ctx, mut s: S) {
+    while c.wait_ms == 0i64 { go_on_app(a, mut c, mut s, c.wait_run, c.wait_arg) }
+    if c.wait_ms > 0i64 { return }
+    for f in a.after { f(mut c, mut s) }
+}
+
+@inline(always)
+priv fn go_on_app<S>(a: App<S>, mut c: Ctx, mut s: S, run: u32, arg: i64) {
+    c.wait_ms = -1i64
+    let f = a.laters[run.to_u64()]
+    f(mut c, mut s, arg)
+}

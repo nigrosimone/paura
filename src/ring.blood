@@ -1,0 +1,99 @@
+/// A batch of sends in one system call, through an io_uring used for nothing else: the sockets are
+/// still watched by epoll and read with recv. (The idea is viltrum's.)
+///
+/// The ring lives in this process's own memory (IORING_SETUP_NO_MMAP), one page for the entries and
+/// one for the counters, so it is an ordinary `Vec`. A send carries MSG_DONTWAIT: it is over when
+/// the call returns, and the kernel keeps nothing. One that took everything leaves no completion,
+/// so only those that did not are looked at. Without a ring (an old kernel, a seccomp filter)
+/// every response goes out with send().
+namespace paura
+
+priv const SLOTS: u64 = 64
+priv const PAGE: u64 = 512
+
+priv struct Ring {
+    /// False when there is no ring to use.
+    on: bool,
+    fd: u32,
+    /// Two pages: the entries at `base`, the counters at `base + PAGE`, in words of 8 bytes.
+    mem: Vec<u64>,
+    base: u64,
+    /// Where the counters are, in words of 4 bytes from the second page.
+    sq_tail: u64,
+    cq_head: u64,
+    cq_tail: u64,
+    cq_mask: u32,
+    cqes: u64,
+    tail: u32,
+    head: u32,
+}
+
+priv fn half(m: Vec<u64>, at: u64) -> u32 { (m[at >> 1] >> ((at & 1) * 32)).to_u32() }
+
+priv fn set_half(mut m: Vec<u64>, at: u64, v: u32) {
+    let s = (at & 1) * 32
+    m[at >> 1] = (m[at >> 1] & (0xffff_ffff_0000_0000u64 >> s)) | (v.to_u64() << s)
+}
+
+priv fn no_ring() -> Ring {
+    Ring { on: false, fd: 0, mem: [], base: 0, sq_tail: 0, cq_head: 0, cq_tail: 0, cq_mask: 0, cqes: 0, tail: 0, head: 0 }
+}
+
+priv fn open_ring() -> Ring needs { Kernel } {
+        let mem: Vec<u64> = Vec.filled(3 * PAGE, 0u64)
+        let at = Kernel.address64(mut mem, 1, 0)
+        let base = ((4096 - (at & 4095)) & 4095) / 8
+        let p: [u32; 30] = [0; 30]
+        // SUBMIT_ALL, SINGLE_ISSUER, DEFER_TASKRUN, NO_MMAP, NO_SQARRAY.
+        p[2] = 0x80 | 0x1000 | 0x2000 | 0x4000 | 0x1_0000
+        let sqes = at + base * 8
+        // sq_off.user_addr and cq_off.user_addr.
+        p[18] = sqes.to_u32()
+        p[19] = (sqes >> 32).to_u32()
+        p[28] = (sqes + 4096).to_u32()
+        p[29] = ((sqes + 4096) >> 32).to_u32()
+        let fd = try { Kernel.uring_setup(425, SLOTS.to_u32(), mut p, mut mem)? } catch { std.os.Errno { .. } => return no_ring() }
+        let c = (base + PAGE) * 2
+        let mask = half(mem, c + (p[22] / 4).to_u64())
+        Ring {
+            on: true, fd: fd.to_u32(), mem, base,
+            sq_tail: c + (p[11] / 4).to_u64(), cq_head: c + (p[20] / 4).to_u64(), cq_tail: c + (p[21] / 4).to_u64(),
+            cq_mask: mask, cqes: base + PAGE + (p[25] / 8).to_u64(), tail: 0, head: 0,
+        }
+}
+
+/// Queues a send of `len` bytes at address `at`. `id` names it if it does not take them all.
+@inline(always) @overflow(wrap)
+priv fn ring_push(mut r: Ring, fd: i32, at: u64, len: u64, id: u64, tls: bool) {
+    let e = r.base + (r.tail.to_u64() & (SLOTS - 1)) * 8
+    // IORING_OP_SEND, IOSQE_CQE_SKIP_SUCCESS. The kernel's TLS refuses MSG_WAITALL, so a short send
+    // would pass for a success there: every result is told.
+    r.mem[e] = 26 | (if tls { 0 } else { 0x40 << 8 }) | (fd.to_u64() << 32)
+    r.mem[e + 1] = 0
+    r.mem[e + 2] = at
+    // MSG_NOSIGNAL | MSG_WAITALL | MSG_DONTWAIT: a short send counts as failed, and is told.
+    r.mem[e + 3] = len | ((if tls { 0x4040 } else { 0x4140 }) << 32)
+    r.mem[e + 4] = id
+    r.mem[e + 5] = 0
+    r.mem[e + 6] = 0
+    r.mem[e + 7] = 0
+    r.tail = r.tail + 1u32
+}
+
+/// Gives the kernel the queued sends, and returns how many it took.
+@inline(always)
+priv fn ring_submit(mut r: Ring, n: u64, out: [u8]) -> u64 needs { Kernel } {
+    set_half(mut r.mem, r.sq_tail, r.tail)
+    try { Kernel.uring_enter(426, r.fd, n.to_u32(), 0, 0, 0, 0, mut r.mem, out)?.to_u64() } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The next send that did not take everything: its id, and how many bytes it took or minus an errno.
+@inline(always) @overflow(wrap)
+priv fn ring_next(mut r: Ring) -> Option<(u64, i32)> {
+    if r.head == half(r.mem, r.cq_tail) { return .None }
+    let e = r.cqes + (r.head & r.cq_mask).to_u64() * 2
+    let (id, res) = (r.mem[e], r.mem[e + 1].to_u32().to_i32())
+    r.head = r.head + 1u32
+    set_half(mut r.mem, r.cq_head, r.head)
+    .Some((id, res))
+}

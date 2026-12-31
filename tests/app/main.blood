@@ -1,0 +1,32 @@
+/// The server for the tests. Usage: server [WORKERS] [PORT]
+namespace server
+
+priv fn number(args: Vec<str>, i: u64, other: u64) -> u64 {
+    if i >= args.len() { return other }
+    let n = 0u64
+    let b: [u8] = args[i]
+    for c in b { n = n * 10 + (c - 48u8).to_u64() }
+    n
+}
+
+pub fn main() {
+    provide { std.sys.Host, paura.Kernel, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let set = paura.Settings { workers: number(args, 0, 0), port: number(args, 1, 8080).to_u16() }
+        // TLS when there is a certificate.
+        let cert = std.sys.Env.var("TLS_CERT") ?? "/certs/server.crt"
+        if (std.sys.Fs.read(cert) catch { _ => [] }).len() != 0 {
+            set.cert = cert
+            set.key = std.sys.Env.var("TLS_KEY") ?? "/certs/server.key"
+            set.tls_port = number([std.sys.Env.var("TLS_PORT") ?? "8081"], 0, 0).to_u16()
+        }
+        // To measure one trick at a time.
+        if std.sys.Env.var("PAURA_GROUP") is .Some(_) { set.group_peers = false }
+        if std.sys.Env.var("PAURA_BATCH") is .Some(_) { set.batch = 1 }
+        if std.sys.Env.var("PAURA_KTLS") is .Some(_) { set.kernel_tls = false }
+        if std.sys.Env.var("PAURA_GATHER") is .Some(_) { set.gather = false }
+        if std.sys.Env.var("PAURA_RING") is .Some(_) { set.ring_from = 0 }
+        let items = load(std.sys.Env.var("DATASET_PATH") ?? "/data/dataset.json")
+        paura.run(set) { build(items) }
+    }
+}

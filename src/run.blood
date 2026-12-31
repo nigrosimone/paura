@@ -1,0 +1,76 @@
+/// Starting the workers.
+namespace paura
+
+pub struct Settings {
+    port: u16 = 8080,
+    /// 0 for one per CPU this process may use.
+    workers: u64 = 0,
+    backlog: i32 = 65_535,
+    max_body: u64 = 16_777_216,
+    idle_seconds: u64 = 75,
+    /// Serve a turn's connections grouped by the CPU their peer sends from.
+    group_peers: bool = true,
+    /// Responses held at most before they are sent, 1 to 16.
+    batch: u64 = 16,
+    /// With little to do, move the connections to few workers, and back when there is more.
+    gather: bool = true,
+    /// A batch of this many responses or more goes out in one call, through io_uring. 0 for never.
+    ring_from: u64 = 3,
+    /// A second port, with TLS, and its certificate chain and key in PEM files. 0 for none.
+    tls_port: u16 = 0,
+    /// Let the kernel encrypt what is sent, when its `tls` module is there. It is worth it with
+    /// OpenSSL 3.5, not with 3.0.
+    kernel_tls: bool = true,
+    cert: str = "",
+    key: str = "",
+}
+
+/// Serves until killed, with a thread for each worker. `make` builds the routes and the state once
+/// in each of them. They live in a process of their own, which is started again if it dies.
+pub fn run<S: std.Storable>(settings: Settings, make: || -> (App<S>, S)) needs { Kernel, std.sys.Stdio, std.tasks.Tasks } {
+    let n = least(if settings.workers == 0 { cpu_count() } else { settings.workers }, std.tasks.Tasks.carrier_limit())
+    let tls = if settings.tls_port == 0u16 { 0 } else { open_tls(settings.cert, settings.key, settings.kernel_tls) }
+    if settings.tls_port != 0u16 && tls == 0 { std.sys.Stdio.eprintln("paura: cannot use ${settings.cert} with ${settings.key}"); return }
+    hold_signals()
+    if n == 1 { serve(settings, tls, 1, make); return }
+    while true {
+        let pid = try { Kernel.fork()? } catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("paura: fork: errno $code"); return } }
+        if pid == 0 {
+            // PR_SET_PDEATHSIG, SIGTERM: the workers do not outlive their parent.
+            let _ = Kernel.prctl(1, 15, 0, 0, 0)
+            serve(settings, tls, n, make)
+            Kernel.exit_now(0)
+        }
+        let stop = wait_stop()
+        if stop { let _ = Kernel.kill(pid, 15) }
+        let status: [i32; 1] = [0]
+        let _ = try { Kernel.waitpid(pid, mut status, 0)? } catch { std.os.Errno { .. } => return }
+        if stop { return }
+        std.sys.Stdio.eprintln("paura: the workers ended (${status[0]}), starting them again")
+        let _ = Kernel.usleep(100_000)
+    }
+}
+
+priv fn serve<S: std.Storable>(settings: Settings, tls: u64, n: u64, make: || -> (App<S>, S)) needs { Kernel, std.sys.Stdio, std.tasks.Tasks } {
+    let b = try { new_board(n)? } catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("paura: socketpair: errno $code"); return } }
+    let inbox = new_inboxes(n)
+    if n == 1 { work(settings, tls, b, inbox, 0, make) } else { scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for me in 0..n {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { work(settings, tls, b, inbox, me, make) }
+            jobs.push_linear(move t)
+        }
+        for t in move jobs { std.tasks.Task.join_ok<()>(move t) }
+    } }
+    for c in move inbox { std.sync.Channel.release<Parcel>(move c) }
+}
+
+priv fn work<S: std.Storable>(settings: Settings, tls: u64, b: Board, inbox: Vec<std.sync.Channel<Parcel>>, me: u64, make: || -> (App<S>, S)) needs { Kernel, std.sys.Stdio } {
+    if b.n > 1 { own_table() }
+    // PR_SET_TIMERSLACK, 1 ns: timers fire when they are due.
+    let _ = Kernel.prctl(29, 1, 0, 0, 0)
+    let (app, state) = make()
+    try { serve_loop(settings, tls, b, inbox, me, app, mut state)? } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("paura: port ${settings.port}: errno $code"),
+    }
+}

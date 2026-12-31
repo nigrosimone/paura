@@ -1,0 +1,131 @@
+/// Few workers when there is little to do. A worker that wakes up for one request pays for a cold
+/// CPU each time, so each gives its connections to a busier one until that has enough, and one that
+/// is full gives half of what it has more to the one with the most room. Each decides alone, from its own CPU time
+/// and from what the others wrote on the board.
+namespace paura
+
+/// A load is measured over this many ns of work or more. After a longer quiet the measure starts
+/// again: the time before a load begins says nothing about it.
+priv const WINDOW: i64 = 50_000_000
+priv const QUIET: i64 = 200_000_000
+/// Loads, in thousandths of a CPU: no worker is filled past FULL, and above HIGH it asks for help.
+/// A move of less than STEP is not worth it, unless it is all there is.
+priv const FULL: u64 = 780
+priv const HIGH: u64 = 930
+priv const STEP: u64 = 100
+/// Connections that move in one turn. A message takes 253 descriptors at most.
+priv const CHUNK: u64 = 250
+/// Words between two loads, so that they are on cache lines of their own.
+priv const STRIDE: u64 = 16
+
+priv struct Board {
+    n: u64,
+    load: Vec<std.sync.Atomic<u64>>,
+    /// A socket pair for each worker: it reads the first, the others write to the second. It carries
+    /// the descriptors, since every thread has a table of its own.
+    mail: Vec<i32>,
+}
+
+/// Connections on their way, with the worker that sent them.
+priv struct Parcel { from: u64, conns: Vec<Conn> }
+
+priv fn new_board(n: u64) -> Board needs { Kernel } fails { std.os.Errno } {
+    let mail: Vec<i32> = []
+    let two: [i32; 2] = [0; 2]
+    // AF_UNIX, SOCK_SEQPACKET.
+    for _i in 0..n { let _ = Kernel.socketpair(1, 5 | NONBLOCK, 0, mut two)?; mail.push(two[0]); mail.push(two[1]) }
+    Board { n, load: std.Vec.zeroed_atomic_u64(n * STRIDE), mail: move mail }
+}
+
+priv fn new_inboxes(n: u64) -> Vec<std.sync.Channel<Parcel>> {
+    let v: Vec<std.sync.Channel<Parcel>> = Vec.new_linear<std.sync.Channel<Parcel>>()
+    for _i in 0..n { v.push_linear(std.sync.Channel.new<Parcel>(0)) }
+    move v
+}
+
+/// A descriptor table of this thread's own. With a shared one each call on a socket pays for
+/// counting its users, and all workers wait for one lock at each accept and close.
+priv fn own_table() needs { Kernel } {
+    // CLOSE_RANGE_UNSHARE on a range with nothing in it. Without it the table stays shared.
+    let _ = Kernel.close_range(0xffff_ffff, 0xffff_ffff, 2)
+}
+
+/// A msghdr, its one iovec, the 8 bytes that say who sends, and the control message.
+priv const IOV: u64 = 56
+priv const WHO: u64 = 72
+priv const CONTROL: u64 = 80
+priv const FDS: u64 = 96
+
+priv fn new_letter() -> Vec<u8> needs { Kernel } {
+    let m: Vec<u8> = Vec.zeroed_u8(FDS + 4 * CHUNK)
+    let at = Kernel.address(mut m, 1, 0)
+    std.bytes.store_u64_le_slice(mut m, 16, at + IOV)
+    std.bytes.store_u64_le_slice(mut m, 24, 1)
+    std.bytes.store_u64_le_slice(mut m, 32, at + CONTROL)
+    std.bytes.store_u64_le_slice(mut m, IOV, at + WHO)
+    std.bytes.store_u64_le_slice(mut m, IOV + 8, 8)
+    m
+}
+
+/// Sends the descriptors. False when the other side has no room now.
+priv fn send_fds(to: i32, from: u64, fds: Vec<i32>) -> bool needs { Kernel } {
+    let m = new_letter()
+    let size = 16 + 4 * fds.len()
+    std.bytes.store_u64_le_slice(mut m, 40, size)
+    std.bytes.store_u64_le_slice(mut m, WHO, from)
+    std.bytes.store_u64_le_slice(mut m, CONTROL, size)
+    // SOL_SOCKET, SCM_RIGHTS.
+    std.bytes.store_u32_le_slice(mut m, CONTROL + 8, 1)
+    std.bytes.store_u32_le_slice(mut m, CONTROL + 12, 1)
+    for k in 0..fds.len() { std.bytes.store_u32_le_slice(mut m, FDS + 4 * k, fds[k].to_u32()) }
+    let n = try { Kernel.sendmsg(to, mut m, MSG_NOSIGNAL)? } catch { std.os.Errno { .. } => 0i64 }
+    n > 0i64
+}
+
+/// One message: who sent it, and the descriptors.
+priv fn take_fds(at: i32, mut fds: Vec<i32>) -> Option<u64> needs { Kernel } {
+    let m = new_letter()
+    std.bytes.store_u64_le_slice(mut m, 40, 16 + 4 * CHUNK)
+    let n = try { Kernel.recvmsg(at, mut m, 0)? } catch { std.os.Errno { .. } => 0i64 }
+    if n <= 0i64 { return .None }
+    let have = (std.bytes.load_u64_le(m, CONTROL) - 16) / 4
+    for k in 0..have { fds.push(std.bytes.load_u32_le(m, FDS + 4 * k).to_i32()) }
+    .Some(std.bytes.load_u64_le(m, WHO))
+}
+
+@inline(always)
+priv fn load_of(b: Board, i: u64) -> u64 { b.load[i * STRIDE].load(std.sync.Ordering.Relaxed) }
+
+/// Adds `more` to a worker's load if it stays within `top`. The worker's next measure replaces it.
+priv fn reserve_load(b: Board, i: u64, more: u64, top: u64) -> bool {
+    if b.load[i * STRIDE].fetch_add(more, std.sync.Ordering.Relaxed) + more <= top { return true }
+    let _ = b.load[i * STRIDE].fetch_sub(more, std.sync.Ordering.Relaxed)
+    false
+}
+
+/// The busiest other worker with room for `load` or a good part of it. Of two that are alike the
+/// first one stays, or they would swap their connections.
+priv fn find_busier(b: Board, me: u64, load: u64) -> Option<u64> {
+    let best = me
+    let top = 0u64
+    for i in 0..b.n {
+        if i == me { continue }
+        let l = load_of(b, i)
+        if l > top && l + least(load, STEP) <= FULL && (l > load || (l == load && i < me)) { best = i; top = l }
+    }
+    if best == me { .None } else { .Some(best) }
+}
+
+/// The other worker with the most room.
+priv fn find_idler(b: Board, me: u64) -> u64 {
+    let best = if me == 0 { 1 } else { 0 }
+    for i in 0..b.n { if i != me && load_of(b, i) < load_of(b, best) { best = i } }
+    best
+}
+
+@inline(always) @overflow(wrap)
+priv fn clock_ns(clock: i32) -> i64 needs { Kernel } {
+    let ts: [i64; 2] = [0; 2]
+    let _ = Kernel.clock_gettime(clock, mut ts)
+    ts[0] * 1_000_000_000 + ts[1]
+}

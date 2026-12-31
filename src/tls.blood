@@ -1,0 +1,117 @@
+/// TLS 1.2 and 1.3 by OpenSSL, which does the handshake and the records, and reads and writes the
+/// socket itself: through memory every byte would be copied twice more.
+namespace paura
+
+/// What a read left behind.
+priv const DRY: u8 = 0
+priv const MORE: u8 = 1
+/// The peer ended its side, or the connection failed.
+priv const ENDED: u8 = 2
+priv const BROKEN: u8 = 3
+
+priv const SSL_WANT_READ: i32 = 2
+priv const SSL_WANT_WRITE: i32 = 3
+priv const SSL_ZERO_RETURN: i32 = 6
+/// OpenSSL's read buffer holds more than this: a read that brought less has emptied the socket.
+priv const SHORT: u64 = 16_384
+
+priv fn c_text(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(s)
+    v.push(0u8)
+    v
+}
+
+/// The context all workers use, so that a ticket from one is good for the others. 0 if the
+/// certificate or its key cannot be used.
+priv fn open_tls(cert: str, key: str, kernel: bool) -> u64 needs { Kernel } {
+    let ctx = Kernel.ssl_ctx_new(Kernel.tls_server_method())
+    if ctx == 0 { return 0 }
+    // TLS 1.2 at least. Writes of what the socket takes, retried from another address, and buffers
+    // given back between records. As much read at once as there is.
+    let _ = Kernel.ssl_ctx_ctrl(ctx, 123, 0x303i64, 0)
+    let _ = Kernel.ssl_ctx_ctrl(ctx, 33, 0x13i64, 0)
+    let _ = Kernel.ssl_ctx_ctrl(ctx, 41, 1i64, 0)
+    // One ticket, not two: each is a write of its own.
+    let _ = Kernel.ssl_ctx_set_num_tickets(ctx, 1)
+    // No compression, the server's order of ciphers, no renegotiation.
+    let _ = Kernel.ssl_ctx_set_options(ctx, (1u64 << 17) | (1u64 << 22) | (1u64 << 30))
+    // SSL_OP_ENABLE_KTLS: the kernel makes the records that go out, when it can.
+    if kernel { let _ = Kernel.ssl_ctx_set_options(ctx, 1u64 << 3) }
+    let _ = Kernel.ssl_ctx_set_ciphersuites(ctx, c_text("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"))
+    let _ = Kernel.ssl_ctx_set_cipher_list(ctx, c_text("ECDHE+AESGCM:ECDHE+CHACHA20"))
+    if Kernel.ssl_ctx_use_certificate_chain_file(ctx, c_text(cert)) != 1i32 { return 0 }
+    if Kernel.ssl_ctx_use_private_key_file(ctx, c_text(key), 1) != 1i32 { return 0 }
+    ctx
+}
+
+/// The server's side of a new connection.
+priv fn open_session(ctx: u64, fd: i32) -> u64 needs { Kernel } {
+    let ssl = Kernel.ssl_new(ctx)
+    if ssl == 0 || Kernel.ssl_set_fd(ssl, fd) != 1i32 { return 0 }
+    Kernel.ssl_set_accept_state(ssl)
+    ssl
+}
+
+/// The same socket under another number. The rest of the session stays as it is.
+priv fn renumber_session(ssl: u64, fd: i32) needs { Kernel } {
+    // BIO_C_SET_FD, BIO_NOCLOSE.
+    let _ = Kernel.bio_set_fd(Kernel.ssl_get_rbio(ssl), 104, 0i64, [fd])
+}
+
+/// Whether the kernel makes the records of this session, and whether it opens them.
+priv fn kernel_sends(ssl: u64) -> bool needs { Kernel } { Kernel.bio_ctrl(Kernel.ssl_get_wbio(ssl), 73, 0i64, 0) == 1i64 }
+priv fn kernel_reads(ssl: u64) -> bool needs { Kernel } { Kernel.bio_ctrl(Kernel.ssl_get_rbio(ssl), 76, 0i64, 0) == 1i64 }
+
+/// The peer asked for new keys. An empty write sends ours and hands them to the kernel, which
+/// OpenSSL does from 3.2. False when it cannot be done.
+priv fn renew_keys(ssl: u64, buf: Vec<u8>) -> bool needs { Kernel } {
+    if Kernel.openssl_version_num() < 0x3020_0000u64 { return false }
+    let _ = Kernel.ssl_write(ssl, buf.view_of()[0..1], 0)
+    Kernel.err_clear_error()
+    Kernel.ssl_get_key_update_type(ssl) < 0i32
+}
+
+/// Fills `buf[from..to]` with what the peer sent. `by_record` when a read of the socket gives one
+/// record at most, so that a short one says nothing.
+@overflow(wrap)
+priv fn read_session(ssl: u64, mut buf: Vec<u8>, from: u64, to: u64, by_record: bool) -> (u64, u8) needs { Kernel } {
+    let bio = Kernel.ssl_get_rbio(ssl)
+    let at = from
+    let seen = Kernel.bio_number_read(bio)
+    let clean = !by_record && Kernel.ssl_has_pending(ssl) == 0i32
+    while at < to {
+        let n = Kernel.ssl_read(ssl, mut buf.slice_mut(at, to), (to - at).to_i32())
+        if n <= 0i32 {
+            let e = Kernel.ssl_get_error(ssl, n)
+            if e == SSL_WANT_READ || e == SSL_WANT_WRITE { return (at - from, DRY) }
+            Kernel.err_clear_error()
+            return (at - from, if e == SSL_ZERO_RETURN { ENDED } else { BROKEN })
+        }
+        at += n.to_u64()
+        let now = Kernel.bio_number_read(bio)
+        let empty = Kernel.ssl_has_pending(ssl) == 0i32
+        // Nothing is left over and the last read was a short one: the next would only say so.
+        if clean && empty && now - seen < SHORT { return (at - from, DRY) }
+        clean = empty && !by_record
+        seen = now
+    }
+    (at - from, MORE)
+}
+
+/// Writes `buf[from..to]` and returns how far it came, and whether the connection still works.
+@overflow(wrap)
+priv fn write_session(ssl: u64, buf: Vec<u8>, from: u64, to: u64) -> (u64, bool) needs { Kernel } {
+    let at = from
+    while at < to {
+        let n = Kernel.ssl_write(ssl, buf.view_of()[at..to], (to - at).to_i32())
+        if n <= 0i32 {
+            let e = Kernel.ssl_get_error(ssl, n)
+            if e == SSL_WANT_WRITE || e == SSL_WANT_READ { return (at, true) }
+            Kernel.err_clear_error()
+            return (at, false)
+        }
+        at += n.to_u64()
+    }
+    (at, true)
+}

@@ -1,0 +1,91 @@
+/// Compressed responses: brotli for those who take it, gzip for the others.
+namespace paura
+
+/// Bodies shorter than this are sent as they are.
+priv const LEAST_BODY: u64 = 256
+
+@derive(Copy, Eq)
+priv enum Coding { Plain, Varies, Br, Gzip }
+
+/// The fields that each coding adds, padded for whole loads.
+priv const CODING_TEXT: [str; 4] = [
+    "",
+    "Vary: Accept-Encoding\r\n                                         ",
+    "Content-Encoding: br\r\nVary: Accept-Encoding\r\n                   ",
+    "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n                 ",
+]
+priv const CODING_LEN: [u64; 4] = [0, 23, 45, 47]
+
+@inline(always)
+priv fn coding_index(k: Coding) -> u64 { match k { .Plain => 0, .Varies => 1, .Br => 2, .Gzip => 3 } }
+
+/// Writes a coding's fields at `at`, and nothing past them.
+@inline(always) @overflow(wrap)
+priv fn put_coding(mut out: [u8], at: u64, k: u64) {
+    let n = CODING_LEN[k]
+    let t: [u8] = CODING_TEXT[k]
+    if n > 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(t, 0), mut out, at)
+        std.simd.u8x32.store(std.simd.u8x32.load(t, n - 32), mut out, at + n - 32)
+    } else if n > 0 {
+        std.simd.u8x16.store(std.simd.u8x16.load(t, 0), mut out, at)
+        std.simd.u8x16.store(std.simd.u8x16.load(t, n - 16), mut out, at + n - 16)
+    }
+}
+
+/// What to answer to an Accept-Encoding: the coding with the highest weight, brotli when equal.
+@overflow(wrap)
+priv fn choose_coding(v: [u8]) -> Coding {
+    let (br, gz, any) = (0u64, 0u64, 0u64)
+    let (saw_br, saw_gz) = (false, false)
+    let at = 0u64
+    while at < v.len {
+        while at < v.len && (v[at] == ' ' || v[at] == 9u8 || v[at] == ',') { at += 1 }
+        let s = at
+        while at < v.len && v[at] != ',' && v[at] != ';' && v[at] != ' ' && v[at] != 9u8 { at += 1 }
+        let n = at - s
+        // The weight in thousandths. One that cannot be read counts as 0.
+        let q = 1000u64
+        while at < v.len && v[at] != ',' {
+            if (v[at] | 0x20) == 'q' && at + 1 < v.len && v[at + 1] == '=' {
+                at += 2
+                q = 0
+                let unit = 1000u64
+                while at < v.len && (v[at] == '.' || v[at] - 48u8 < 10u8) {
+                    if v[at] != '.' { q += (v[at] - 48u8).to_u64() * unit; unit /= 10 }
+                    at += 1
+                }
+            } else { at += 1 }
+        }
+        if n == 2 && name_is(v, s, "br") { br = q; saw_br = true }
+        else if n == 4 && name_is(v, s, "gzip") { gz = q; saw_gz = true }
+        else if n == 1 && v[s] == '*' { any = q }
+    }
+    if !saw_br { br = any }
+    if !saw_gz { gz = any }
+    if br > 0 && br >= gz { Coding.Br } else if gz > 0 { Coding.Gzip } else { Coding.Varies }
+}
+
+/// Middleware for `use_after`: compresses text, JSON and HTML for the clients that take it. A
+/// handler that sets Content-Encoding or `Cache-Control: no-transform` keeps its body as it is.
+pub fn compress<S>(mut c: Ctx, mut _s: S) { c.compress_body() }
+
+@overflow(wrap)
+priv fn Ctx.compress_body(mut c: Ctx) {
+    let n = c.at - c.from
+    if n < LEAST_BODY || c.as_is || c.kind == Kind.Bytes || c.code == 204u16 || c.code == 206u16 || c.code == 304u16 { return }
+    c.coding = match c.header("accept-encoding") { .Some(v) => choose_coding(v), .None => Coding.Varies }
+    if c.coding == Coding.Varies { return }
+    let z = 0u64
+    if c.coding == Coding.Br {
+        if c.brotli.is_empty() { c.brotli.push(Brotli.new()) }
+        z = c.brotli[0].compress(c.out, c.from, c.at, mut c.packed)
+    } else {
+        if c.gzip.is_empty() { c.gzip.push(std.compress.deflate.CompressScratch.new()) }
+        c.packed.clear()
+        z = std.compress.gzip.compress_level_with_scratch_into(c.out.view_of()[c.from..c.at], 1u8, mut c.gzip[0], mut c.packed)
+    }
+    if z >= n { c.coding = Coding.Varies; return }
+    let _ = std.slice.copy_bytes(mut c.out.slice_mut(c.from, c.from + z), c.packed.view_of()[0..z])
+    c.at = c.from + z
+}

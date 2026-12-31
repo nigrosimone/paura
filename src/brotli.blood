@@ -1,0 +1,421 @@
+/// Brotli (RFC 7932) for response bodies of a few KB: repeats are searched in one pass, and each
+/// block has its own three codes. No dictionary, and no more state than fits in the L1 cache.
+namespace paura
+
+/// The most bytes in a block. Repeats are searched inside a block only. Every table is a fixed
+/// array and every index is masked to its size, so no bounds check is left in the loops.
+priv const BLOCK: u64 = 32_752
+priv const AT: u64 = 0x7fff
+priv const CMD: u64 = 0x3fff
+priv const HASH_ROWS: u64 = 4096
+/// Earlier places looked at for each position.
+priv const DEPTH: u64 = 3
+/// A repeat at the last distance this long is taken with no search.
+priv const SURE: u64 = 8
+/// A repeat this long is taken at once.
+priv const NICE: u64 = 48
+/// What a repeat has to save, and what one more byte of waiting has to, in 1/30 of a bit.
+priv const WORTH: i64 = 360
+priv const WAIT: i64 = 60
+/// Literals of each of the two kinds from which two codes are worth their room.
+priv const LEAST_TWO: u64 = 48
+/// No distance symbol follows the command.
+priv const NO_DIST: u64 = 127
+
+pub struct Brotli {
+    priv head: [u16; 4096] = [0; 4096],
+    priv prev: [u16; 32768] = [0; 32768],
+    /// The block, from 1 on.
+    priv text: [u8; 32896] = [0; 32896],
+    /// For each command: literals and copy length, their extra bits, and its symbols.
+    priv runs: [u32; 16384] = [0; 16384],
+    priv syms: [u32; 16384] = [0; 16384],
+    priv extra: [u64; 16384] = [0; 16384],
+    priv n: u64 = 0,
+    /// The last four distances, newest first.
+    priv last: [u64; 4] = [4, 11, 15, 16],
+    /// Literals after a digit or ':' are counted apart, and may have a code of their own.
+    priv lit: [[u32; 256]; 2] = [[0; 256]; 2],
+    priv cmd: [u32; 1024] = [0; 1024],
+    priv dist: [u32; 128] = [0; 128],
+    priv lit_code: [[u32; 256]; 2] = [[0; 256]; 2],
+    priv cmd_code: [u32; 1024] = [0; 1024],
+    priv dist_code: [u32; 128] = [0; 128],
+    priv k: Codes = Codes {},
+    /// The same for the code that the lengths of another code are sent with.
+    priv k2: Codes = Codes {},
+    priv lens: [u8; 1024] = [0; 1024],
+    priv len_counts: [u32; 24] = [0; 24],
+    priv len_codes: [u32; 32] = [0; 32],
+}
+
+pub fn Brotli.new() -> Brotli { Brotli {} }
+
+priv const INS_BASE: [u64; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+priv const INS_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+priv const LEN_BASE: [u64; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+priv const LEN_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+priv const DIST_BITS: [u8; 128] = dist_bits()
+priv fn dist_bits() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for s in 16u64..64u64 { t[s] = ((s - 14) >> 1).to_u8() }
+    t
+}
+/// The first symbol for each 8 literal codes and 8 length codes.
+priv const CELLS: [u64; 9] = [128, 192, 384, 256, 320, 512, 448, 576, 640]
+
+priv const INS_CODE: [u8; 256] = small_codes(INS_BASE)
+priv const LEN_CODE: [u8; 256] = small_codes(LEN_BASE)
+priv fn small_codes(base: [u64; 24]) -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for v in 0u64..256u64 { t[v] = code_of(base, v).to_u8() }
+    t
+}
+priv fn code_of(base: [u64; 24], v: u64) -> u64 {
+    let c = 23u64
+    while c > 0 && base[c] > v { c -= 1 }
+    c
+}
+
+@inline(always) @overflow(wrap)
+priv fn Brotli.four(z: Brotli, p: u64) -> u32 { std.bytes.load_u32_le(z.text, p & AT) }
+
+/// How many bytes at `x` and `y` are the same, up to `most_len`.
+@inline(always) @overflow(wrap)
+priv fn Brotli.same(z: Brotli, x: u64, y: u64, most_len: u64) -> u64 {
+    let n = 0u64
+    loop {
+        let m = (std.simd.u8x32.load(z.text, x + n & AT) == std.simd.u8x32.load(z.text, y + n & AT)).bitmask()
+        if m != 0xffff_ffffu32 { return least(n + (~m).trailing_zeros().to_u64(), most_len) }
+        n += 32
+        if n >= most_len { return most_len }
+    }
+}
+
+@derive(Copy)
+priv struct Repeat { len: u64, dist: u64, gain: i64 }
+
+/// Makes `p` the newest place with its four bytes, and returns the one before.
+@inline(always) @overflow(wrap)
+priv fn Brotli.note(mut z: Brotli, p: u64) -> u64 {
+    let h = (z.four(p) * 0x9E37_79B1u32 >> 20u32).to_u64()
+    let c = z.head[h]
+    z.prev[p & AT] = c
+    z.head[h] = p.to_u16()
+    c.to_u64()
+}
+
+/// The best repeat that starts at `p`. Place 0 is "none": the byte there is not text.
+@inline(always) @overflow(wrap)
+priv fn Brotli.find(mut z: Brotli, p: u64, end: u64, last: u64) -> Repeat {
+    let r = Repeat { len: 0, dist: 0, gain: WORTH }
+    if last < p && (z.four(p - last) ^ z.four(p)) & 0xff_ffffu32 == 0u32 {
+        let l = z.same(p, p - last, end - p)
+        let g = l.to_i64() * 135 + 100
+        if g > r.gain { r = Repeat { len: l, dist: last, gain: g } }
+        if l >= SURE { let _ = z.note(p); return r }
+    }
+    let c = z.note(p)
+    let off = 0u64
+    for _k in 0u64..DEPTH {
+        // Only a place that also has the byte after the best one can be better.
+        if z.four(c + off) == z.four(p + off) && c != 0 {
+            let l = z.same(p, c, end - p)
+            let d = p - c
+            let g = l.to_i64() * 135 - (63 - d.leading_zeros()).to_i64() * 30
+            if g > r.gain { r = Repeat { len: l, dist: d, gain: g }; off = l - 3 }
+        }
+        c = z.prev[c & AT].to_u64()
+    }
+    r
+}
+
+/// Cuts the text, from 1 to `end`, into commands, and counts their symbols.
+@overflow(wrap)
+priv fn Brotli.cut(mut z: Brotli, end: u64) {
+    z.head = [0; 4096]
+    z.n = 0
+    let stop = if end > 8 { end - 7 } else { 1 }
+    let (p, from) = (1u64, 1u64)
+    while p < stop {
+        let last = z.last[0]
+        let r = z.find(p, end, last)
+        if r.len == 0 { z.literal(p); p += 1; continue }
+        let seen = p
+        while r.len < NICE && p + 1 < stop && (r.len < SURE || r.dist != last) {
+            let q = z.find(p + 1, end, last)
+            seen = p + 1
+            if q.gain < r.gain + WAIT { break }
+            z.literal(p)
+            r = q
+            p += 1
+        }
+        z.command(p - from, r.len, r.dist)
+        p += r.len
+        from = p
+        let _ = z.note(seen + 1)
+        if seen + 2 < p { let _ = z.note(seen + 2) }
+    }
+    if from < end {
+        while p < end { z.literal(p); p += 1 }
+        let ins = end - from
+        let i = ins_code(ins)
+        let s = CELLS[(i >> 3) * 3] + ((i & 7) << 3)
+        z.cmd[s & 1023] += 1
+        // The copy never happens: the block ends with its literals.
+        z.runs[z.n & CMD] = (ins | 2u64 << 16).to_u32()
+        z.extra[z.n & CMD] = (ins - INS_BASE[i]) | INS_BITS[i] << 56
+        z.syms[z.n & CMD] = (s | NO_DIST << 10).to_u32()
+        z.n += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Brotli.literal(mut z: Brotli, p: u64) {
+    let after = if z.text[p - 1 & AT] - 48u8 < 12u8 { 1u64 } else { 0 }
+    z.lit[after][z.text[p & AT].to_u64()] += 1
+}
+
+@inline(always)
+priv fn ins_code(n: u64) -> u64 { if n < 256 { INS_CODE[n & 255].to_u64() & 31 } else { code_of(INS_BASE, n) } }
+@inline(always)
+priv fn len_code(n: u64) -> u64 { if n < 256 { LEN_CODE[n & 255].to_u64() & 31 } else { code_of(LEN_BASE, n) } }
+
+@inline(always) @overflow(wrap)
+priv fn Brotli.command(mut z: Brotli, ins: u64, len: u64, d: u64) {
+    let i = ins_code(ins)
+    let l = len_code(len)
+    let cell = CELLS[(i >> 3) * 3 + (l >> 3)]
+    let (ds, dx) = (0u64, 0u64)
+    if d != z.last[0] {
+        let near = d - z.last[0] + 3
+        let near2 = d - z.last[1] + 3
+        if d == z.last[1] { ds = 1 }
+        else if d == z.last[2] { ds = 2 }
+        else if d == z.last[3] { ds = 3 }
+        else if near < 7 { ds = 0x975_0468u64 >> (near * 4) & 15 }
+        else if near2 < 7 { ds = 0xfdb_0aceu64 >> (near2 * 4) & 15 }
+        else {
+            let q = d + 3
+            let n = 62 - q.leading_zeros()
+            ds = 14 + 2 * n + (q >> n & 1)
+            dx = q & ((1u64 << n) - 1)
+        }
+        z.last = [d, z.last[0], z.last[1], z.last[2]]
+    }
+    if ds == 0 && i < 8 && l < 16 { cell -= 128; ds = NO_DIST } else { z.dist[ds & 127] += 1 }
+    let s = cell + ((i & 7) << 3 | (l & 7))
+    z.cmd[s & 1023] += 1
+    let ib = INS_BITS[i]
+    let k = z.n & CMD
+    z.runs[k] = (ins | len << 16).to_u32()
+    z.extra[k] = (ins - INS_BASE[i]) | (len - LEN_BASE[l]) << ib | (ib + LEN_BITS[l]) << 56
+    z.syms[k] = (s | ds << 10 | dx << 17).to_u32()
+    z.n += 1
+}
+
+/// The order in which the lengths of the length codes are sent.
+priv const SENT: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Writes the code just made in `z.k`, for an alphabet of `abits` bits.
+@overflow(wrap)
+priv fn Brotli.put_code(mut z: Brotli, mut w: Bits, mut out: [u8], abits: u64) {
+    if z.k.n <= 4 { put_small_code(mut z.k, mut w, mut out, abits); return }
+    // Runs of lengths: 0 to 15, 16 repeats the last one, 17 repeats 0.
+    let (n, prev, next, i) = (0u64, 8u8, 0u64, 0u64)
+    while i < z.k.n {
+        let s = z.k.used[i & 1023].to_u64()
+        if s > next { put_run(mut z.lens, mut n, 0u8, s - next, true) }
+        let l = z.k.len[s & 1023]
+        let c = 1u64
+        while i + c < z.k.n && z.k.used[(i + c) & 1023].to_u64() == s + c && z.k.len[(s + c) & 1023] == l { c += 1 }
+        put_run(mut z.lens, mut n, l, c, prev == l)
+        prev = l
+        next = s + c
+        i += c
+    }
+    for j in 0..n { z.len_counts[(z.lens[j & 1023] & 31u8).to_u64()] += 1 }
+    make_codes(mut z.k2, mut z.len_counts, 5, mut z.len_codes)
+    let lens: [u8; 32] = [0; 32]
+    let one = z.k2.n == 1
+    for j in 0..z.k2.n { let s = z.k2.used[j & 1023].to_u64() & 31; lens[s] = if one { 3u8 } else { z.k2.len[s] } }
+    let skip = if lens[1] != 0u8 || lens[2] != 0u8 { 0u64 } else if lens[3] != 0u8 { 2 } else { 3 }
+    put_bits(mut w, mut out, skip, 2)
+    let top = 18u64
+    if !one { while lens[SENT[top - 1]] == 0u8 { top -= 1 } }
+    for j in skip..top {
+        let l = lens[SENT[j]].to_u64()
+        put_bits(mut w, mut out, 0xf1_2370u64 >> (l * 4) & 15, 0x42_2342u64 >> (l * 4) & 15)
+    }
+    for j in 0..n {
+        let r = z.lens[j & 1023]
+        let s = (r & 31u8).to_u64()
+        let c = z.len_codes[s].to_u64()
+        let x = if s < 16 { 0u64 } else { s - 14 }
+        put_bits(mut w, mut out, (c & 0xffff) | (r >> 5u8).to_u64() << (c >> 16 & 63), (c >> 16) + x)
+    }
+}
+
+/// Adds `count` times the length `l` to the runs: the symbol, and its extra bits from bit 5.
+/// `again` when `l` is the length a repeat would repeat.
+@overflow(wrap)
+priv fn put_run(mut runs: [u8], mut n: u64, l: u8, count: u64, again: bool) {
+    let c = count
+    if !again { runs[n] = l; n += 1; c -= 1 }
+    let (sym, bits) = if l == 0u8 { (17u8, 3u64) } else { (16u8, 2u64) }
+    if c < 3 { for _i in 0..c { runs[n] = l; n += 1 }; return }
+    // Repeats one after the other multiply, so the count is written in digits, the highest first.
+    c -= 3
+    let from = n
+    loop {
+        runs[n] = sym | ((c & ((1u64 << bits) - 1)) << 5).to_u8()
+        n += 1
+        c >>= bits
+        if c == 0 { break }
+        c -= 1
+    }
+    let (a, z) = (from, n - 1)
+    while a < z { let t = runs[a]; runs[a] = runs[z]; runs[z] = t; a += 1; z -= 1 }
+}
+
+/// Up to four symbols are listed, the shortest codes first.
+@overflow(wrap)
+priv fn put_small_code(mut k: Codes, mut w: Bits, mut out: [u8], abits: u64) {
+    if k.n == 0 { k.used[0] = 0; k.len[0] = 0u8 }
+    let n = most(k.n, 1)
+    for i in 1..n {
+        let j = i
+        while j > 0 && k.len[k.used[j].to_u64()] < k.len[k.used[j - 1].to_u64()] {
+            let t = k.used[j]; k.used[j] = k.used[j - 1]; k.used[j - 1] = t
+            j -= 1
+        }
+    }
+    put_bits(mut w, mut out, 1 | (n - 1) << 2, 4)
+    for i in 0..n { put_bits(mut w, mut out, k.used[i].to_u64(), abits) }
+    if n == 4 { put_bits(mut w, mut out, if k.len[k.used[0].to_u64()] == 1u8 { 1 } else { 0 }, 1) }
+}
+
+/// Copies `n` bytes, and up to 31 more, to place 1.
+@overflow(wrap)
+priv fn Brotli.take(mut z: Brotli, src: [u8], from: u64, n: u64) {
+    let i = 0u64
+    while i < n {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + i), mut z.text, 1 + i)
+        i += 32
+    }
+}
+
+/// Compresses `src[from..end]` into `out` and returns the length. `src` is readable
+/// for [[PAD]] bytes past `end`.
+@overflow(wrap)
+pub fn Brotli.compress(mut z: Brotli, src: [u8], from: u64, end: u64, mut out: Vec<u8>) -> u64 {
+    let need = (end - from) + (end - from) / 4 + 2048
+    if out.len() < need { out.resize_u8(need, 0u8) }
+    z.last = [4, 11, 15, 16]
+    let w = Bits {}
+    // A window of 64 KiB.
+    put_bits(mut w, mut out, 0, 1)
+    if from == end { put_bits(mut w, mut out, 3, 2) }
+    let at = from
+    while at < end {
+        let n = least(end - at, BLOCK)
+        // The first literal is coded by the byte before it.
+        z.text[0] = if at == from { 0u8 } else { src[at - 1] }
+        z.take(src, at, n)
+        z.cut(n + 1)
+        z.emit(n, at + n == end, mut w, mut out)
+        at += n
+    }
+    w.at + (if w.n > 0 { 1u64 } else { 0u64 })
+}
+
+@overflow(wrap)
+priv fn Brotli.emit(mut z: Brotli, n: u64, is_last: bool, mut w: Bits, mut out: [u8]) {
+    // The last block is marked and says that it is not empty, any other that it is compressed.
+    put_bits(mut w, mut out, if is_last { 1 } else { 0 }, if is_last { 2 } else { 1 })
+    put_bits(mut w, mut out, (n - 1) << 2, if is_last { 18 } else { 19 })
+    // One type of block each, distances without postfix or direct codes.
+    put_bits(mut w, mut out, 0, 9)
+    let digits = 0u64
+    let others = 0u64
+    for i in 0u64..256u64 { others += z.lit[0][i].to_u64(); digits += z.lit[1][i].to_u64() }
+    // At most 14 bits, so that four literals fit in one write.
+    if digits >= LEAST_TWO && others >= LEAST_TWO {
+        // The context is the high six bits of the byte before. Two codes; the map is 12 times the
+        // first, 3 times the second and 49 times the first, as runs under a code of three symbols.
+        put_bits(mut w, mut out, 1 | 1 << 2, 6)
+        put_bits(mut w, mut out, 1 | 4 << 1, 5)
+        put_bits(mut w, mut out, 1 | 2 << 2 | 6 << 4 | 3 << 7 | 5 << 10, 13)
+        put_bits(mut w, mut out, 1 | 4 << 2, 5)
+        put_bits(mut w, mut out, 0, 3)
+        put_bits(mut w, mut out, 3 | 17 << 2, 7)
+        // No move-to-front, and one code for distances.
+        put_bits(mut w, mut out, 0, 2)
+        make_codes(mut z.k, mut z.lit[0], 14, mut z.lit_code[0])
+        z.put_code(mut w, mut out, 8)
+        make_codes(mut z.k, mut z.lit[1], 14, mut z.lit_code[1])
+        z.put_code(mut w, mut out, 8)
+    } else {
+        put_bits(mut w, mut out, 0, 4)
+        for i in 0u64..256u64 { z.lit[0][i] += z.lit[1][i]; z.lit[1][i] = 0 }
+        make_codes(mut z.k, mut z.lit[0], 14, mut z.lit_code[0])
+        z.put_code(mut w, mut out, 8)
+        z.lit_code[1] = z.lit_code[0]
+    }
+    make_codes(mut z.k, mut z.cmd, 15, mut z.cmd_code)
+    z.put_code(mut w, mut out, 10)
+    make_codes(mut z.k, mut z.dist, 15, mut z.dist_code)
+    z.put_code(mut w, mut out, 6)
+    // A copy, so that it stays in registers.
+    let v = Bits { at: w.at, acc: w.acc, n: w.n }
+    let p = 1u64
+    for i in 0..z.n {
+        let (r, x, s) = (z.runs[i & CMD].to_u64(), z.extra[i & CMD], z.syms[i & CMD].to_u64())
+        let c = z.cmd_code[s & 1023].to_u64()
+        let cl = c >> 16
+        let xn = x >> 56
+        let xv = x & 0xff_ffff_ffff_ffffu64
+        // Most commands fit in one write, so a second one is a branch that is rarely taken.
+        flush_bits(mut v, mut out)
+        add_bits(mut v, c & 0xffff, cl)
+        if v.n + xn > 63 { flush_bits(mut v, mut out) }
+        add_bits(mut v, xv, xn)
+        let left = r & 0xffff
+        let q = p
+        // Four at a time, and what is past the last one is masked away.
+        loop {
+            // The byte before and four literals; `m` has bit 7 of each byte from '0' to ';'.
+            let t = std.bytes.load_u64_le(z.text, q - 1 & AT)
+            let y = t ^ 0x3030_3030_3030_3030u64
+            let m = ~((y & 0x7f7f_7f7f_7f7f_7f7fu64) + 0x7474_7474_7474_7474u64 | y)
+            let a0 = z.lit_code[m >> 7 & 1][t >> 8 & 255].to_u64()
+            let a1 = z.lit_code[m >> 15 & 1][t >> 16 & 255].to_u64()
+            let a2 = z.lit_code[m >> 23 & 1][t >> 24 & 255].to_u64()
+            let a3 = z.lit_code[m >> 31 & 1][t >> 32 & 255].to_u64()
+            let n1 = a0 >> 16
+            let n2 = n1 + (a1 >> 16)
+            let n3 = n2 + (a2 >> 16)
+            let bits = if left > 0 { n1 } else { 0 }
+            bits = if left > 1 { n2 } else { bits }
+            bits = if left > 2 { n3 } else { bits }
+            bits = if left > 3 { n3 + (a3 >> 16) } else { bits }
+            let four = (a0 & 0xffff) | (a1 & 0xffff) << (n1 & 63) | (a2 & 0xffff) << (n2 & 63) | (a3 & 0xffff) << (n3 & 63)
+            if v.n + bits > 63 { flush_bits(mut v, mut out) }
+            add_bits(mut v, four & ((1u64 << (bits & 63)) - 1), bits)
+            if left <= 4 { break }
+            left -= 4
+            q += 4
+        }
+        p += (r & 0xffff) + (r >> 16)
+        // The code of NO_DIST is empty.
+        let ds = s >> 10 & 127
+        let d = z.dist_code[ds].to_u64()
+        let dn = (d >> 16) + DIST_BITS[ds].to_u64()
+        if v.n + dn > 63 { flush_bits(mut v, mut out) }
+        add_bits(mut v, (d & 0xffff) | (s >> 17) << (d >> 16 & 63), dn)
+    }
+    flush_bits(mut v, mut out)
+    w.at = v.at
+    w.acc = v.acc
+    w.n = v.n
+}

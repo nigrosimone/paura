@@ -1,0 +1,163 @@
+/// The Linux calls the workers make, on raw descriptors.
+namespace paura
+
+pub shareable extern service Kernel {
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn close(fd: i32) -> i32 = "close";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut len: [u32]) -> i32 = "getsockopt";
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, @ptr event: [u32]) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    fn epoll_wait(ep: i32, @ptr mut events: [u32], max: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait";
+    fn epoll_pwait2(ep: i32, @ptr mut events: [u32], max: i32, @ptr limit: [i64], mask: u64) -> i32 fails { std.os.Errno } = "epoll_pwait2";
+    fn timerfd_create(clock: i32, flags: i32) -> i32 fails { std.os.Errno } = "timerfd_create";
+    fn timerfd_settime(fd: i32, flags: i32, @ptr spec: [i64], old: u64) -> i32 fails { std.os.Errno } = "timerfd_settime";
+    fn socketpair(domain: i32, kind: i32, proto: i32, @ptr mut fds: [i32]) -> i32 fails { std.os.Errno } = "socketpair";
+    fn sendmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn clock_gettime(clock: i32, @ptr mut ts: [i64]) -> i32 = "clock_gettime";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    fn exit_now(code: i32) = "_exit";
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
+    fn sigwait(@ptr set: [u64], @ptr mut sig: [i32]) -> i32 = "sigwait";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 fails { std.os.Errno } = "signalfd";
+    fn uring_setup(nr: i64, ...entries: u32, @ptr mut params: [u32], @ptr mut mem: [u64]) -> i64 fails { std.os.Errno } = "syscall";
+    /// `mem` and `out` are what the kernel reads and writes by address: the call ignores them, and
+    /// the compiler learns from them that it does.
+    fn uring_enter(nr: i64, ...fd: u32, submit: u32, wait: u32, flags: u32, sig: u64, sigsz: u64, @ptr mut mem: [u64], @ptr out: [u8]) -> i64 fails { std.os.Errno } = "syscall";
+    /// memmove of nothing: it returns the address.
+    fn address(@ptr mut at: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn address64(@ptr mut at: [u64], from: u64, n: u64) -> u64 = "memmove";
+    fn usleep(us: u32) -> i32 = "usleep";
+    fn sched_getaffinity(pid: i32, bytes: u64, @ptr mut mask: [u64]) -> i32 fails { std.os.Errno } = "sched_getaffinity";
+
+    // OpenSSL. Its objects are addresses here, 0 for none.
+    fn tls_server_method() -> u64 = "TLS_server_method";
+    fn ssl_ctx_new(method: u64) -> u64 = "SSL_CTX_new";
+    fn ssl_ctx_ctrl(ctx: u64, what: i32, n: i64, p: u64) -> i64 = "SSL_CTX_ctrl";
+    fn ssl_ctx_set_options(ctx: u64, bits: u64) -> u64 = "SSL_CTX_set_options";
+    fn ssl_ctx_set_num_tickets(ctx: u64, n: u64) -> i32 = "SSL_CTX_set_num_tickets";
+    fn ssl_ctx_set_ciphersuites(ctx: u64, @ptr names: [u8]) -> i32 = "SSL_CTX_set_ciphersuites";
+    fn ssl_ctx_set_cipher_list(ctx: u64, @ptr names: [u8]) -> i32 = "SSL_CTX_set_cipher_list";
+    fn ssl_ctx_use_certificate_chain_file(ctx: u64, @ptr path: [u8]) -> i32 = "SSL_CTX_use_certificate_chain_file";
+    fn ssl_ctx_use_private_key_file(ctx: u64, @ptr path: [u8], kind: i32) -> i32 = "SSL_CTX_use_PrivateKey_file";
+    fn ssl_new(ctx: u64) -> u64 = "SSL_new";
+    fn ssl_free(ssl: u64) = "SSL_free";
+    fn ssl_set_fd(ssl: u64, fd: i32) -> i32 = "SSL_set_fd";
+    fn ssl_get_wbio(ssl: u64) -> u64 = "SSL_get_wbio";
+    fn ssl_clear_options(ssl: u64, bits: u64) -> u64 = "SSL_clear_options";
+    fn openssl_version_num() -> u64 = "OpenSSL_version_num";
+    fn ssl_get_key_update_type(ssl: u64) -> i32 = "SSL_get_key_update_type";
+    fn bio_ctrl(bio: u64, what: i32, n: i64, p: u64) -> i64 = "BIO_ctrl";
+    fn bio_set_fd(bio: u64, what: i32, n: i64, @ptr fd: [i32]) -> i64 = "BIO_ctrl";
+    fn ssl_get_rbio(ssl: u64) -> u64 = "SSL_get_rbio";
+    fn ssl_set_accept_state(ssl: u64) = "SSL_set_accept_state";
+    fn ssl_do_handshake(ssl: u64) -> i32 = "SSL_do_handshake";
+    fn ssl_read(ssl: u64, @ptr mut buf: [u8], n: i32) -> i32 = "SSL_read";
+    fn ssl_write(ssl: u64, @ptr buf: [u8], n: i32) -> i32 = "SSL_write";
+    fn ssl_get_error(ssl: u64, ret: i32) -> i32 = "SSL_get_error";
+    fn ssl_has_pending(ssl: u64) -> i32 = "SSL_has_pending";
+    fn ssl_shutdown(ssl: u64) -> i32 = "SSL_shutdown";
+    fn err_clear_error() = "ERR_clear_error";
+    fn bio_number_read(bio: u64) -> u64 = "BIO_number_read";
+}
+
+priv const EPOLLIN: u32 = 0x1
+priv const EPOLLOUT: u32 = 0x4
+priv const EPOLLERR: u32 = 0x8
+priv const EPOLLHUP: u32 = 0x10
+priv const EPOLLRDHUP: u32 = 0x2000
+priv const EPOLLET: u32 = 0x8000_0000
+priv const MSG_NOSIGNAL: i32 = 0x4000
+/// `SOCK_NONBLOCK | SOCK_CLOEXEC`.
+priv const NONBLOCK: i32 = 0x80800
+
+/// `struct epoll_event` is packed on x86-64: the mask, then 64 bits of data. This is x86-64 only.
+priv const EVENT_WORDS: u64 = 3
+
+/// Nanoseconds of a clock that never goes back.
+@inline(always) @overflow(wrap)
+priv fn monotonic() -> i64 needs { Kernel } {
+    let ts: [i64; 2] = [0; 2]
+    let _ = Kernel.clock_gettime(1, mut ts)
+    ts[0] * 1_000_000_000 + ts[1]
+}
+
+priv fn watch(ep: i32, fd: i32, events: u32, token: u32) needs { Kernel } fails { std.os.Errno } {
+    let event: [u32; 3] = [events, token, 0]
+    let _ = Kernel.epoll_ctl(ep, 1, fd, event)?
+}
+
+priv fn unwatch(ep: i32, fd: i32) needs { Kernel } {
+    let event: [u32; 3] = [0; 3]
+    let _ = try { Kernel.epoll_ctl(ep, 2, fd, event)? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// A listener of this worker alone: the kernel spreads connections over the workers' sockets.
+/// Accepted sockets inherit TCP_NODELAY, which saves a call for each.
+priv fn open_listener(port: u16, backlog: i32) -> i32 needs { Kernel } fails { std.os.Errno } {
+    let fd = Kernel.socket(2, 1 | NONBLOCK, 0)?
+    let on: [i32; 1] = [1]
+    let _ = Kernel.setsockopt(fd, 1, 2, on, 4)?
+    let _ = Kernel.setsockopt(fd, 1, 15, on, 4)?
+    let _ = Kernel.setsockopt(fd, 6, 1, on, 4)?
+    let addr: [u8; 16] = [0; 16]
+    addr[0] = 2
+    addr[2] = (port >> 8).to_u8()
+    addr[3] = (port & 0xff).to_u8()
+    let _ = Kernel.bind(fd, addr, 16)?
+    let _ = Kernel.listen(fd, backlog)?
+    fd
+}
+
+/// SIGINT and SIGTERM, which come as events.
+priv const STOPS: u64 = (1u64 << 1) | (1u64 << 14)
+
+/// Before the threads start, which take the mask from here. OpenSSL writes without MSG_NOSIGNAL, so
+/// SIGPIPE is held back for good. SIGCHLD is for the parent.
+priv fn hold_signals() needs { Kernel } {
+    let set: [u64; 16] = [0; 16]
+    set[0] = STOPS | (1u64 << 12) | (1u64 << 16)
+    let _ = Kernel.sigprocmask(0, set, 0)
+}
+
+/// Waits until the child ends or a signal asks to stop. True for a stop. As the first process of a
+/// container the parent must take SIGTERM itself, or nothing happens.
+priv fn wait_stop() -> bool needs { Kernel } {
+    let set: [u64; 16] = [0; 16]
+    set[0] = STOPS | (1u64 << 16)
+    let sig: [i32; 1] = [0]
+    let _ = Kernel.sigwait(set, mut sig)
+    sig[0] != 17i32
+}
+
+/// SO_INCOMING_CPU: where the peer's packets arrive, over loopback the CPU of the peer's thread.
+priv fn incoming_cpu(fd: i32) -> u32 needs { Kernel } {
+    let v: [i32; 1] = [-1]
+    let n: [u32; 1] = [4]
+    let _ = Kernel.getsockopt(fd, 1, 49, mut v, mut n)
+    (v[0] + 1).to_u32() & 1023
+}
+
+priv fn cpu_count() -> u64 needs { Kernel } {
+    let mask: [u64; 16] = [0; 16]
+    try { let _ = Kernel.sched_getaffinity(0, 128, mut mask)? } catch { std.os.Errno { .. } => return 1 }
+    let n = 0u64
+    for w in mask { n += w.popcount() }
+    if n == 0 { 1 } else { n }
+}
+
+@inline(always) priv fn most_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+@inline(always) priv fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline(always) priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

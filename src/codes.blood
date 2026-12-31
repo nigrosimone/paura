@@ -1,0 +1,153 @@
+/// Bits written low first, and prefix codes made from how often each symbol comes.
+namespace paura
+
+/// Where the next bits go. `acc` holds the `n` bits, fewer than 8, not in a whole byte yet.
+priv struct Bits { at: u64 = 0, acc: u64 = 0, n: u64 = 0 }
+
+/// Writes the low `n` bits of `v`, at most 56. The bits above them are 0.
+@inline(always) @overflow(wrap)
+priv fn put_bits(mut w: Bits, mut out: [u8], v: u64, n: u64) {
+    w.acc |= v << (w.n & 63)
+    w.n += n
+    std.bytes.store_u64_le_slice(mut out, w.at, w.acc)
+    w.at += w.n >> 3
+    w.acc >>= w.n & 56
+    w.n &= 7
+}
+
+/// The work of [[make_codes]], kept to have no allocation.
+priv struct Codes {
+    /// The symbols with a count, in order. Only their `len` is right.
+    used: [u16; 1024] = [0; 1024],
+    n: u64 = 0,
+    len: [u8; 1024] = [0; 1024],
+    order: [u16; 1024] = [0; 1024],
+    w: [u32; 1024] = [0; 1024],
+}
+
+/// Adds bits with no write. The caller knows that they fit in `acc`.
+@inline(always) @overflow(wrap)
+priv fn add_bits(mut w: Bits, v: u64, n: u64) {
+    w.acc |= v << (w.n & 63)
+    w.n += n
+}
+
+/// Writes the whole bytes in `acc`, which has fewer than 64 bits.
+@inline(always) @overflow(wrap)
+priv fn flush_bits(mut w: Bits, mut out: [u8]) {
+    std.bytes.store_u64_le_slice(mut out, w.at, w.acc)
+    w.at += w.n >> 3
+    w.acc >>= w.n & 56
+    w.n &= 7
+}
+
+priv const REVERSED: [u8; 256] = reversed()
+@overflow(wrap)
+priv fn reversed() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0u64..256u64 {
+        let r = 0u64
+        for k in 0u64..8u64 { if i & (1u64 << k) != 0 { r |= 128u64 >> k } }
+        t[i] = r.to_u8()
+    }
+    t
+}
+
+/// Gives each symbol with a count a code of at most `max` bits: `table[s]` is the code, low bit
+/// first, and its length at bit 16. The counts are set back to 0.
+@overflow(wrap)
+priv fn make_codes(mut k: Codes, mut counts: [u32], max: u64, mut table: [u32]) {
+    let m = 0u64
+    let zero = std.simd.u32x8.splat(0u32)
+    let i = 0u64
+    while i + 8 <= counts.len {
+        let b = (std.simd.u32x8.load_slice(counts, i) != zero).bitmask()
+        while b != 0u32 {
+            k.used[m & 1023] = (i + b.trailing_zeros().to_u64()).to_u16()
+            m += 1
+            b &= b - 1u32
+        }
+        i += 8
+    }
+    k.n = m
+    if m < 2 {
+        if m == 1 { let s = k.used[0].to_u64(); k.len[s] = 0; table[s] = 0; counts[s] = 0 }
+        return
+    }
+    // By count: one bucket for each below 63, and the few above are put in order by hand.
+    let to: [u16; 65] = [0; 65]
+    for j in 0..m { to[least(counts[k.used[j & 1023].to_u64()].to_u64(), 63) + 1] += 1 }
+    for j in 1u64..65u64 { to[j] += to[j - 1] }
+    let big = to[63].to_u64()
+    for j in 0..m {
+        let s = k.used[j & 1023].to_u64()
+        let c = least(counts[s].to_u64(), 63)
+        let at = to[c].to_u64()
+        to[c] += 1
+        k.order[at & 1023] = s.to_u16()
+        k.w[at & 1023] = counts[s]
+    }
+    for j in big + 1..m {
+        let (s, c, q) = (k.order[j], k.w[j], j)
+        while q > big && k.w[q - 1] > c { k.order[q] = k.order[q - 1]; k.w[q] = k.w[q - 1]; q -= 1 }
+        k.order[q] = s
+        k.w[q] = c
+    }
+    let at_len: [u64; 32] = count_lengths(mut k.w, m, max)
+    let l = max
+    let j = 0u64
+    let next: [u32; 32] = [0; 32]
+    while l > 0 {
+        for _x in 0..at_len[l] { k.len[k.order[j & 1023].to_u64() & 1023] = l.to_u8(); j += 1 }
+        l -= 1
+    }
+    let code = 0u32
+    for x in 1..max + 1 { next[x] = code; code = (code + at_len[x].to_u32()) << 1 }
+    for x in 0..m {
+        let s = k.used[x & 1023].to_u64()
+        let n = k.len[s & 1023].to_u64() & 15
+        let c = next[n].to_u64()
+        next[n] += 1
+        let r = (REVERSED[c & 255].to_u64() << 8 | REVERSED[(c >> 8) & 255].to_u64()) >> (16 - n)
+        table[s] = (r | n << 16).to_u32()
+        counts[s] = 0
+    }
+}
+
+/// How many codes have each length, for the counts `a[0..m]` in rising order. Moffat and
+/// Katajainen's method, which works in place.
+@overflow(wrap)
+priv fn count_lengths(mut a: [u32; 1024], m: u64, max: u64) -> [u64; 32] {
+    let out: [u64; 32] = [0; 32]
+    a[0] += a[1]
+    let (root, leaf) = (0u64, 2u64)
+    for next in 1..m - 1 {
+        let x = 0u32
+        if leaf >= m || a[root] < a[leaf] { x = a[root]; a[root] = next.to_u32(); root += 1 } else { x = a[leaf]; leaf += 1 }
+        if leaf >= m || (root < next && a[root] < a[leaf]) { x += a[root]; a[root] = next.to_u32(); root += 1 } else { x += a[leaf]; leaf += 1 }
+        a[next] = x
+    }
+    a[m - 2] = 0
+    let j = m - 2
+    while j > 0 { j -= 1; a[j] = a[a[j].to_u64()] + 1u32 }
+    let (free, depth, r) = (1u64, 0u64, m - 1)
+    while free > 0 {
+        let inner = 0u64
+        while r > 0 && a[r - 1].to_u64() == depth { inner += 1; r -= 1 }
+        out[least(depth, max)] += free - inner
+        free = 2 * inner
+        depth += 1
+    }
+    // Codes cut to `max` bits take too much of the space: shorter ones are made longer for them.
+    let sum = 0u64
+    for l in 1..max + 1 { sum += out[l] << (max - l) }
+    while sum > 1u64 << max {
+        let l = max - 1
+        while out[l] == 0 { l -= 1 }
+        out[l] -= 1
+        out[l + 1] += 2
+        out[max] -= 1
+        sum -= 1
+    }
+    out
+}

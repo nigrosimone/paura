@@ -1,0 +1,291 @@
+/// The HTTP/1.1 request parser. One pass over a buffer that is readable for [[PAD]] bytes past
+/// its end, so that every load is a whole vector. Strict where a proxy could disagree with it.
+namespace paura
+
+pub const PAD: u64 = 64
+/// The longest request head taken.
+priv const MAX_HEAD: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Patch, Options, Other }
+
+/// Where the parts of a request are, as offsets into its buffer.
+@derive(Copy)
+pub struct Head {
+    method: Method = Method.Get,
+    path: u64 = 0,
+    path_end: u64 = 0,
+    query: u64 = 0,
+    query_end: u64 = 0,
+    fields: u64 = 0,
+    fields_end: u64 = 0,
+    body: u64 = 0,
+    body_end: u64 = 0,
+    /// The first byte after the request.
+    next: u64 = 0,
+    length: u64 = 0,
+    has_length: bool = false,
+    chunked: bool = false,
+    keep: bool = true,
+    expect: bool = false,
+    hosts: u8 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum Parsed { Done, More, Bad(u16) }
+
+@inline(always)
+priv fn mask(v: simd<bool, 32>) -> u32 { v.bitmask() }
+
+/// The first byte at or after `at` that is not above ' ', or is `also` or DEL. `end` when none.
+@inline(always) @overflow(wrap)
+priv fn scan_target(b: [u8], from: u64, end: u64, also: u8) -> u64 {
+    let at = from
+    let sp = std.simd.u8x32.splat(33u8)
+    let q = std.simd.u8x32.splat(also)
+    let del = std.simd.u8x32.splat(127u8)
+    while at < end {
+        let v = std.simd.u8x32.load(b, at)
+        let m = mask((v < sp) | (v == q) | (v == del))
+        if m != 0 { return at + m.trailing_zeros().to_u64() }
+        at += 32
+    }
+    end
+}
+
+/// The first control byte but TAB at or after `at`: the CR that ends a line, when the line is right.
+@inline(always) @overflow(wrap)
+priv fn scan_line(b: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    let sp = std.simd.u8x32.splat(32u8)
+    let tab = std.simd.u8x32.splat(9u8)
+    let del = std.simd.u8x32.splat(127u8)
+    while at < end {
+        let v = std.simd.u8x32.load(b, at)
+        let m = mask(((v < sp) & (v != tab)) | (v == del))
+        if m != 0 { return at + m.trailing_zeros().to_u64() }
+        at += 32
+    }
+    end
+}
+
+/// Compares the field name at `at`, of the length of `name`, which is in lower case.
+@inline(always) @overflow(wrap)
+priv fn name_is(b: [u8], at: u64, name: [u8]) -> bool {
+    for i in 0..name.len { if (b[at + i] | 0x20) != name[i] { return false } }
+    true
+}
+
+/// True when the list `b[at..end]` has the token `want`, which is in lower case.
+@overflow(wrap)
+priv fn has_token(b: [u8], from: u64, end: u64, want: [u8]) -> bool {
+    let at = from
+    while at < end {
+        while at < end && (b[at] == ' ' || b[at] == 9u8 || b[at] == ',') { at += 1 }
+        let s = at
+        while at < end && b[at] != ',' { at += 1 }
+        let e = at
+        while e > s && (b[e - 1] == ' ' || b[e - 1] == 9u8) { e -= 1 }
+        if e - s == want.len && name_is(b, s, want) { return true }
+    }
+    false
+}
+
+/// A field name is made of token characters only.
+priv const TOKEN: [bool; 128] = token_table()
+priv fn token_table() -> [bool; 128] {
+    let t: [bool; 128] = [false; 128]
+    for c in 48u64..58u64 { t[c] = true }
+    for c in 65u64..91u64 { t[c] = true; t[c + 32] = true }
+    for c in [33u64, 35u64, 36u64, 37u64, 38u64, 39u64, 42u64, 43u64, 45u64, 46u64, 94u64, 95u64, 96u64, 124u64, 126u64] { t[c] = true }
+    t
+}
+
+/// The line for a field the parser has to know. 0 when it is right, or the status to refuse it with.
+@inline(never) @overflow(wrap)
+priv fn known_field(b: [u8], name: u64, len: u64, value: u64, end: u64, mut h: Head) -> u16 {
+    if len == 14 && name_is(b, name, "content-length") {
+        if value == end { return 400 }
+        let n = 0u64
+        for i in value..end {
+            let d = b[i] - 48u8
+            if b[i] < 48u8 || d > 9u8 || n > 99_999_999_999_999u64 { return 400 }
+            n = n * 10 + d.to_u64()
+        }
+        if h.has_length && h.length != n { return 400 }
+        h.has_length = true
+        h.length = n
+    } else if len == 17 && name_is(b, name, "transfer-encoding") {
+        if h.chunked || end - value != 7 || !name_is(b, value, "chunked") { return 501 }
+        h.chunked = true
+    } else if len == 10 && name_is(b, name, "connection") {
+        if has_token(b, value, end, "close") { h.keep = false }
+        else if has_token(b, value, end, "keep-alive") { h.keep = true }
+    } else if len == 6 && name_is(b, name, "expect") {
+        if end - value != 12 || !name_is(b, value, "100-continue") { return 417 }
+        h.expect = true
+    }
+    0
+}
+
+/// Parses the head at `at`. Offsets in `h` are right only when it is Done.
+@overflow(wrap)
+priv fn parse_head(b: [u8], from: u64, end: u64, mut h: Head) -> Parsed {
+    let at = from
+    // An empty line before a request is skipped.
+    while at + 1 < end && b[at] == 13u8 && b[at + 1] == 10u8 { at += 2 }
+    let start = at
+    let w = b.load_u32_le(at)
+    if w == 0x2054_4547u32 { h.method = Method.Get; at += 4 }
+    else if w == 0x5453_4f50u32 && b[at + 4] == ' ' { h.method = Method.Post; at += 5 }
+    else {
+        while at < end && b[at] > ' ' && b[at] < 127u8 && TOKEN[b[at].to_u64()] { at += 1 }
+        if at >= end { return if end - start > 32 { Parsed.Bad(400) } else { Parsed.More } }
+        if b[at] != ' ' || at == start { return Parsed.Bad(400) }
+        h.method = other_method(b[start..at])
+        at += 1
+    }
+    if at >= end { return Parsed.More }
+    h.path = at
+    let p = scan_target(b, at, end, '?')
+    if p >= end { return if end - start > MAX_HEAD { Parsed.Bad(414) } else { Parsed.More } }
+    h.path_end = p
+    h.query = p
+    h.query_end = p
+    if b[p] == '?' {
+        h.query = p + 1
+        p = scan_target(b, p + 1, end, ' ')
+        if p >= end { return if end - start > MAX_HEAD { Parsed.Bad(414) } else { Parsed.More } }
+        h.query_end = p
+    }
+    if b[p] != ' ' { return Parsed.Bad(400) }
+    if b[h.path] != '/' {
+        let to = absolute_path(b, h.path, h.path_end)
+        if to == 0 && !(h.method == Method.Options && h.path_end - h.path == 1 && b[h.path] == '*') { return Parsed.Bad(400) }
+        if to != 0 { h.path = to }
+    }
+    // " HTTP/1.1\r\n"
+    if p + 11 > end { return Parsed.More }
+    let v = b.load_u64_le(p + 1)
+    if v == 0x302e_312f_5054_5448u64 { h.keep = false }
+    else if v != 0x312e_312f_5054_5448u64 { return Parsed.Bad(if (v & 0xff_ffff_ffffu64) == 0x2f_5054_5448u64 { 505 } else { 400 }) }
+    if b[p + 9] != 13u8 || b[p + 10] != 10u8 { return Parsed.Bad(400) }
+    at = p + 11
+    h.fields = at
+    while true {
+        if at + 1 >= end { break }
+        if b[at] == 13u8 {
+            if b[at + 1] != 10u8 { return Parsed.Bad(400) }
+            h.fields_end = at
+            h.body = at + 2
+            if at - start > MAX_HEAD { return Parsed.Bad(431) }
+            if h.hosts != 1u8 && v == 0x312e_312f_5054_5448u64 { return Parsed.Bad(400) }
+            if h.chunked && (h.has_length || v == 0x302e_312f_5054_5448u64) { return Parsed.Bad(400) }
+            return Parsed.Done
+        }
+        let name = at
+        while TOKEN[(b[at] & 127u8).to_u64()] && b[at] < 128u8 { at += 1 }
+        if at >= end { break }
+        if b[at] != ':' || at == name { return Parsed.Bad(400) }
+        let len = at - name
+        at += 1
+        while b[at] == ' ' || b[at] == 9u8 { at += 1 }
+        let value = at
+        let eol = scan_line(b, at, end)
+        if eol + 1 >= end { break }
+        if b[eol] != 13u8 || b[eol + 1] != 10u8 { return Parsed.Bad(400) }
+        at = eol + 2
+        if len == 4 {
+            if (b.load_u32_le(name) | 0x2020_2020u32) == 0x7473_6f68u32 { h.hosts = h.hosts + 1u8 }
+        } else if len == 14 || len == 17 || len == 10 || len == 6 {
+            while eol > value && (b[eol - 1] == ' ' || b[eol - 1] == 9u8) { eol -= 1 }
+            let bad = known_field(b, name, len, value, eol, mut h)
+            if bad != 0 { return Parsed.Bad(bad) }
+        }
+    }
+    if end - start > MAX_HEAD { Parsed.Bad(431) } else { Parsed.More }
+}
+
+@inline(never)
+priv fn other_method(name: [u8]) -> Method {
+    if std.bytes.eq(name, "HEAD") { Method.Head } else if std.bytes.eq(name, "PUT") { Method.Put } else if std.bytes.eq(name, "DELETE") { Method.Delete }
+    else if std.bytes.eq(name, "PATCH") { Method.Patch } else if std.bytes.eq(name, "OPTIONS") { Method.Options } else { Method.Other }
+}
+
+/// The path of an absolute target such as `http://host/path`, or 0.
+@inline(never)
+priv fn absolute_path(b: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    while at + 2 < end && b[at] != ':' { at += 1 }
+    if at + 2 >= end || b[at + 1] != '/' || b[at + 2] != '/' { return 0 }
+    at += 3
+    while at < end && b[at] != '/' { at += 1 }
+    if at < end { at } else { 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u64() }
+    let l = c | 0x20
+    if l >= 97u8 && l <= 102u8 { (l - 87u8).to_u64() } else { 16 }
+}
+
+/// Walks the chunks from `mark`, the first line not yet seen whole, and leaves `mark` where the
+/// next walk starts. Done with `h.next` set once the last chunk and its trailers are there.
+@overflow(wrap)
+priv fn walk_chunks(b: [u8], end: u64, max: u64, mut mark: u64, mut size: u64, mut h: Head) -> Parsed {
+    loop {
+        let at = mark
+        let n = 0u64
+        let digits = 0u64
+        while at < end && digits < 9 {
+            let d = hex_value(b[at])
+            if d == 16 { break }
+            n = n * 16 + d
+            digits += 1
+            at += 1
+        }
+        if at >= end { return Parsed.More }
+        if digits == 0 || digits == 9 { return Parsed.Bad(400) }
+        let eol = scan_line(b, at, end)
+        if b[at] != 13u8 && b[at] != ';' { return Parsed.Bad(400) }
+        if eol - mark > 256 { return Parsed.Bad(400) }
+        if eol + 1 >= end { return Parsed.More }
+        if b[eol] != 13u8 || b[eol + 1] != 10u8 { return Parsed.Bad(400) }
+        at = eol + 2
+        if n == 0 {
+            // Trailers are read and dropped.
+            while true {
+                if at + 1 >= end { return if end - mark > MAX_HEAD { Parsed.Bad(431) } else { Parsed.More } }
+                if b[at] == 13u8 && b[at + 1] == 10u8 { h.next = at + 2; return Parsed.Done }
+                let e = scan_line(b, at, end)
+                if e + 1 >= end { return if end - mark > MAX_HEAD { Parsed.Bad(431) } else { Parsed.More } }
+                if b[e] != 13u8 || b[e + 1] != 10u8 { return Parsed.Bad(400) }
+                at = e + 2
+            }
+        }
+        if size + n > max { return Parsed.Bad(413) }
+        if at + n + 2 > end { return Parsed.More }
+        if b[at + n] != 13u8 || b[at + n + 1] != 10u8 { return Parsed.Bad(400) }
+        size += n
+        mark = at + n + 2
+    }
+}
+
+/// Moves the data of whole, checked chunks together at `h.body`.
+@overflow(wrap)
+priv fn join_chunks(mut b: [u8], mut h: Head) {
+    let at = h.body
+    let to = h.body
+    while true {
+        let n = 0u64
+        while hex_value(b[at]) < 16 { n = n * 16 + hex_value(b[at]); at += 1 }
+        while b[at] != 10u8 { at += 1 }
+        at += 1
+        if n == 0 { break }
+        std.slice.copy_within(mut b, to, at, n)
+        to += n
+        at += n + 2
+    }
+    h.body_end = to
+}

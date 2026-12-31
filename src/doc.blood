@@ -1,0 +1,497 @@
+/// A JSON document of any shape. It has its own copy of every key and string.
+namespace paura
+
+@derive(Copy, Eq)
+pub enum Shape { Null, Bool, Int, Real, Text, List, Map }
+
+/// The deepest nesting taken.
+priv const MAX_NEST: u64 = 1024
+
+priv const NULL: u64 = 0
+priv const FALSE: u64 = 1
+priv const TRUE: u64 = 2
+priv const INT: u64 = 3
+priv const REAL: u64 = 4
+/// A string that is written as it is kept, and one that has something to escape.
+priv const PLAIN: u64 = 5
+priv const ODD: u64 = 6
+priv const LIST: u64 = 7
+priv const MAP: u64 = 8
+
+/// One value. `a` is its kind and, from bit 8, the length of a string or the nodes of a list or
+/// map. `b` is the number's bits, where the string is in `text`, or the first of the nodes.
+@derive(Copy)
+priv struct Node { a: u64, b: u64 }
+
+pub struct Doc {
+    /// The root, then the items of each list, and the keys and values of each map, side by side.
+    priv nodes: Vec<Node> = [],
+    priv count: u64 = 0,
+    /// The items of the lists and maps that are still open.
+    priv open: Vec<Node> = [],
+    /// Every string, between its quotes, with its escapes undone.
+    priv text: Vec<u8> = [],
+    priv used: u64 = 0,
+    /// Bytes in strings that are not PLAIN.
+    priv odd: u64 = 0,
+    /// Where each list's items are: start, and length from bit 32. Inner lists come first.
+    priv lists: Vec<u64> = [],
+    priv frames: [u64; 1024] = [0; 1024],
+}
+
+pub fn Doc.new() -> Doc { Doc {} }
+
+@inline(always) @overflow(wrap)
+priv fn skip_space(b: [u8], at: u64) -> u64 { if b[at] > ' ' { at } else { skip_spaces(b, at) } }
+
+@inline(never) @overflow(wrap)
+priv fn skip_spaces(b: [u8], from: u64) -> u64 {
+    let at = from
+    while b[at] == ' ' || b[at] == 10u8 || b[at] == 13u8 || b[at] == 9u8 { at += 1 }
+    at
+}
+
+/// The value of a hex digit, or 255.
+priv const HEX: [u8; 256] = hex_table()
+priv fn hex_table() -> [u8; 256] {
+    let t: [u8; 256] = [255; 256]
+    for i in 0u64..10u64 { t[48 + i] = i.to_u8() }
+    for i in 0u64..6u64 { t[65 + i] = (10 + i).to_u8(); t[97 + i] = (10 + i).to_u8() }
+    t
+}
+
+/// Four hex digits, or more than 0xffff.
+@inline(always) @overflow(wrap)
+priv fn hex4(b: [u8], at: u64) -> u32 {
+    let w = std.bytes.load_u32_le(b, at)
+    let (h0, h1) = (HEX[(w & 255u32).to_u64()].to_u32(), HEX[(w >> 8u32 & 255u32).to_u64()].to_u32())
+    let (h2, h3) = (HEX[(w >> 16u32 & 255u32).to_u64()].to_u32(), HEX[(w >> 24u32).to_u64()].to_u32())
+    if (h0 | h1 | h2 | h3) > 15u32 { return 0x1_0000u32 }
+    h0 << 12u32 | h1 << 8u32 | h2 << 4u32 | h3
+}
+
+/// What a one-letter escape stands for, or 0.
+@inline(always)
+priv fn escaped(c: u8) -> u8 {
+    match c { '"' => '"', '\\' => '\\', '/' => '/', 'n' => 10u8, 't' => 9u8, 'r' => 13u8, 'b' => 8u8, 'f' => 12u8, _ => 0u8 }
+}
+
+/// Copies the rest of a string from its first backslash, at `from`, to `to` in `text`. Returns
+/// where the text after it starts, or 0. `to` ends at the closing quote.
+@inline(never) @overflow(wrap)
+priv fn unescape(b: [u8], from: u64, mut text: [u8], mut to: u64, mut odd: bool) -> u64 {
+    let at = from
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    let space = std.simd.u8x32.splat(' ')
+    loop {
+        let c = b[at]
+        if c == '"' { text[to] = '"'; return at + 1 }
+        if c != '\\' { return 0 }
+        if b[at + 1] == 'u' {
+            let u = hex4(b, at + 2)
+            if u > 0xffffu32 { return 0 }
+            at += 6
+            if u - 0xd800u32 < 0x800u32 {
+                // Half of a pair is refused: no text has it.
+                if u >= 0xdc00u32 || b[at] != '\\' || b[at + 1] != 'u' { return 0 }
+                let v = hex4(b, at + 2)
+                if v - 0xdc00u32 >= 0x400u32 { return 0 }
+                at += 6
+                u = 0x1_0000u32 + ((u - 0xd800u32) << 10u32) + (v - 0xdc00u32)
+            }
+            if u < 0x80u32 {
+                text[to] = u.to_u8()
+                to += 1
+                if u < 32u32 || u == 34u32 || u == 92u32 { odd = true }
+            } else if u < 0x800u32 {
+                text[to] = (0xc0u32 | u >> 6u32).to_u8()
+                text[to + 1] = (0x80u32 | u & 63u32).to_u8()
+                to += 2
+            } else if u < 0x1_0000u32 {
+                text[to] = (0xe0u32 | u >> 12u32).to_u8()
+                text[to + 1] = (0x80u32 | u >> 6u32 & 63u32).to_u8()
+                text[to + 2] = (0x80u32 | u & 63u32).to_u8()
+                to += 3
+            } else {
+                text[to] = (0xf0u32 | u >> 18u32).to_u8()
+                text[to + 1] = (0x80u32 | u >> 12u32 & 63u32).to_u8()
+                text[to + 2] = (0x80u32 | u >> 6u32 & 63u32).to_u8()
+                text[to + 3] = (0x80u32 | u & 63u32).to_u8()
+                to += 4
+            }
+        } else {
+            let e = escaped(b[at + 1])
+            if e == 0u8 { return 0 }
+            text[to] = e
+            to += 1
+            at += 2
+            if e != '/' { odd = true }
+        }
+        // The plain text up to the next escape.
+        loop {
+            let v = std.simd.u8x32.load(b, at)
+            std.simd.u8x32.store(v, mut text, to)
+            let m = mask((v == quote) | (v == slash) | (v < space))
+            if m != 0u32 { let k = m.trailing_zeros().to_u64(); at += k; to += k; break }
+            at += 32
+            to += 32
+        }
+    }
+}
+
+priv const TENS: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+/// Adds the digits at `at` to `w`. Past 19 digits `w` is wrong, and not used.
+@inline(always) @overflow(wrap)
+priv fn read_digits(b: [u8], mut at: u64, mut w: u64) {
+    loop {
+        let x = std.bytes.load_u64_le(b, at) ^ 0x3030_3030_3030_3030u64
+        if ((x + 0x0606_0606_0606_0606u64) | x) & 0xf0f0_f0f0_f0f0_f0f0u64 != 0 { break }
+        // Eight digits, joined two by two.
+        let y = x * 10 + (x >> 8)
+        let z = ((y & 0x0000_00ff_0000_00ffu64) * 0x000f_4240_0000_0064u64 + (y >> 16 & 0x0000_00ff_0000_00ffu64) * 0x0000_2710_0000_0001u64) >> 32
+        w = w * 100_000_000 + (z & 0xffff_ffffu64)
+        at += 8
+    }
+    loop {
+        let d = b[at] - 48u8
+        if d > 9u8 { break }
+        w = w * 10 + d.to_u64()
+        at += 1
+    }
+}
+
+/// Reads the number at `at`, or returns false.
+@inline(always) @overflow(wrap)
+priv fn read_number(b: [u8], mut at: u64, mut out: Node) -> bool {
+    let start = at
+    let neg = b[at] == '-'
+    if neg { at += 1 }
+    let first = at
+    let w = 0u64
+    if b[at] == '0' { at += 1 } else {
+        if b[at] - 49u8 > 8u8 { return false }
+        read_digits(b, mut at, mut w)
+    }
+    let digits = at - first
+    let (exp, real) = (0i64, false)
+    if b[at] == '.' {
+        at += 1
+        let s = at
+        read_digits(b, mut at, mut w)
+        if at == s { return false }
+        digits += at - s
+        exp = 0i64 - (at - s).to_i64()
+        real = true
+    }
+    if (b[at] | 0x20) == 'e' {
+        at += 1
+        let down = b[at] == '-'
+        if down || b[at] == '+' { at += 1 }
+        let (s, x) = (at, 0u64)
+        while b[at] - 48u8 < 10u8 { if x < 100_000 { x = x * 10 + (b[at] - 48u8).to_u64() }; at += 1 }
+        if at == s { return false }
+        exp += if down { 0i64 - x.to_i64() } else { x.to_i64() }
+        real = true
+    }
+    if !real && digits < 19 {
+        out = Node { a: INT, b: if neg { 0 - w } else { w } }
+        return true
+    }
+    // Both parts are exact doubles, so one operation rounds right.
+    let v = 0.0
+    if digits < 20 && w <= 0x20_0000_0000_0000u64 && exp >= -22i64 && exp <= 22i64 {
+        v = w.to_i64().to_f64()
+        if exp < 0i64 { v = v / TENS[(0i64 - exp).to_u64()] } else { v = v * TENS[exp.to_u64()] }
+        if neg { v = -v }
+    } else {
+        v = std.num.parse_f64_bytes(b[start..at]) catch { std.Malformed { .. } => return false }
+        if !std.f64.is_finite(v) { return false }
+    }
+    out = Node { a: REAL, b: v.to_bits() }
+    true
+}
+
+@inline(never)
+priv fn grow_nodes(mut v: Vec<Node>) {
+    let n = v.len() + 256
+    for _i in 0..n { v.push(Node { a: 0, b: 0 }) }
+}
+
+/// Reads `b[from..end]`, a whole JSON text. False when it is not one, or is nested too deep.
+/// `b` is readable for [[PAD]] bytes past `end`.
+@overflow(wrap)
+pub fn Doc.read(mut d: Doc, mut b: [u8], from: u64, end: u64) -> bool {
+    // A 0 after the text stops every loop, so none of them looks for the end.
+    let kept = b[end]
+    b[end] = 0u8
+    let need = end - from + 2 * PAD
+    if d.text.len() < need { d.text.resize_u8(need, ' ') }
+    let at = d.read_value(b, from)
+    b[end] = kept
+    at == end
+}
+
+/// Returns the end of the text, or 0.
+@overflow(wrap)
+priv fn Doc.read_value(mut d: Doc, b: [u8], from: u64) -> u64 {
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    let space = std.simd.u8x32.splat(' ')
+    let high = std.simd.u8x32.splat(0u8)
+    // Three spaces are kept before the text for the UTF-8 check.
+    let (used, count, top, base, depth) = (3u64, 1u64, 0u64, 0u64, 0u64)
+    let in_map = false
+    let odd_bytes = 0u64
+    d.lists.clear()
+    let at = skip_space(b, from)
+    loop {
+        // A key and its value, or a value.
+        let wants_value = !in_map
+        loop {
+            let node = Node { a: 0, b: 0 }
+            let c = b[at]
+            if c == '"' {
+                let to = used + 1
+                let p = at + 1
+                d.text[used] = '"'
+                let kind = PLAIN
+                loop {
+                    let v = std.simd.u8x32.load(b, p)
+                    std.simd.u8x32.store(v, mut d.text, to)
+                    high = high | v
+                    let m = mask((v == quote) | (v == slash) | (v < space))
+                    if m != 0u32 {
+                        let k = m.trailing_zeros().to_u64()
+                        p += k
+                        to += k
+                        if b[p] == '"' { p += 1; break }
+                        let odd = false
+                        p = unescape(b, p, mut d.text, mut to, mut odd)
+                        if p == 0 { return 0 }
+                        // Its later bytes were not looked at, so the check is made.
+                        high = high | std.simd.u8x32.splat(128u8)
+                        if odd { kind = ODD; odd_bytes += to - used }
+                        break
+                    }
+                    p += 32
+                    to += 32
+                }
+                node = Node { a: kind | (to - used - 1) << 8, b: used }
+                used = to + 1
+                at = p
+            } else if !wants_value {
+                return 0
+            } else if c == '{' || c == '[' {
+                at = skip_space(b, at + 1)
+                let kind = if c == '{' { MAP } else { LIST }
+                if b[at] == c + 2u8 {
+                    at += 1
+                    node = Node { a: kind, b: 0 }
+                } else {
+                    if depth == MAX_NEST { return 0 }
+                    d.frames[depth] = base << 1 | (if in_map { 1u64 } else { 0u64 })
+                    depth += 1
+                    base = top
+                    in_map = c == '{'
+                    wants_value = !in_map
+                    continue
+                }
+            } else if c == '-' || c - 48u8 < 10u8 {
+                if !read_number(b, mut at, mut node) { return 0 }
+            } else {
+                let w = std.bytes.load_u32_le(b, at)
+                if w == 0x6c6c_756eu32 { at += 4 }
+                else if w == 0x6575_7274u32 { node = Node { a: TRUE, b: 0 }; at += 4 }
+                else if w == 0x736c_6166u32 && b[at + 4] == 'e' { node = Node { a: FALSE, b: 0 }; at += 5 }
+                else { return 0 }
+            }
+            if top == d.open.len() { grow_nodes(mut d.open) }
+            d.open[top] = node
+            top += 1
+            if wants_value { break }
+            at = skip_space(b, at)
+            if b[at] != ':' { return 0 }
+            at = skip_space(b, at + 1)
+            wants_value = true
+        }
+        // After a value: a comma, or the end of one or more lists and maps.
+        loop {
+            at = skip_space(b, at)
+            if depth == 0 {
+                if d.nodes.is_empty() { grow_nodes(mut d.nodes) }
+                d.nodes[0] = d.open[0]
+                d.count = count
+                d.used = used
+                d.odd = odd_bytes
+                if mask(high >= std.simd.u8x32.splat(128u8)) != 0u32 && !d.is_text() { return 0 }
+                return at
+            }
+            let c = b[at]
+            if c == ',' { at = skip_space(b, at + 1); break }
+            if c != (if in_map { '}' } else { ']' }) { return 0 }
+            at += 1
+            let n = top - base
+            while count + n > d.nodes.len() { grow_nodes(mut d.nodes) }
+            for i in 0..n { d.nodes[count + i] = d.open[base + i] }
+            if !in_map { d.lists.push(count | n << 32) }
+            d.open[base] = Node { a: (if in_map { MAP } else { LIST }) | n << 8, b: count }
+            count += n
+            top = base + 1
+            depth -= 1
+            base = d.frames[depth] >> 1
+            in_map = d.frames[depth] & 1 == 1
+        }
+    }
+}
+
+/// Whether all the strings are UTF-8. A quote stands between any two.
+priv fn Doc.is_text(d: Doc) -> bool { std.bytes.is_valid_utf8_range(d.text, 3, d.used) }
+
+/// How many lists the document has, the empty ones aside.
+pub fn Doc.lists(d: Doc) -> u64 { d.lists.len() }
+/// How many items list `i` has.
+pub fn Doc.list_len(d: Doc, i: u64) -> u64 { d.lists[i] >> 32 }
+
+/// Reverses the items of list `i` from `from` up to `to`.
+@overflow(wrap)
+pub fn Doc.reverse(mut d: Doc, i: u64, from: u64, to: u64) requires from <= to {
+    let l = d.lists[i]
+    if to > l >> 32 { return }
+    let x = (l & 0xffff_ffffu64) + from
+    let y = (l & 0xffff_ffffu64) + to
+    while x + 1 < y {
+        y -= 1
+        let t = d.nodes[x]
+        d.nodes[x] = d.nodes[y]
+        d.nodes[y] = t
+        x += 1
+    }
+}
+
+/// The first value of the document. The nodes of others come from `item` and `get`.
+pub fn Doc.root(_d: Doc) -> u64 { 0 }
+
+pub fn Doc.shape(d: Doc, node: u64) -> Shape {
+    match d.nodes[node].a & 255 { 0 => Shape.Null, 1 => Shape.Bool, 2 => Shape.Bool, 3 => Shape.Int, 4 => Shape.Real, 5 => Shape.Text, 6 => Shape.Text, 7 => Shape.List, _ => Shape.Map }
+}
+
+/// The items of a list, or the members of a map.
+pub fn Doc.len(d: Doc, node: u64) -> u64 {
+    let a = d.nodes[node].a
+    if a & 255 == LIST { a >> 8 } else if a & 255 == MAP { a >> 9 } else { 0 }
+}
+
+/// The node of item `i` of a list, or of the value of member `i` of a map.
+pub fn Doc.item(d: Doc, node: u64, i: u64) -> Option<u64> {
+    if i >= d.len(node) { return .None }
+    .Some(d.nodes[node].b + (if d.nodes[node].a & 255 == MAP { i * 2 + 1 } else { i }))
+}
+
+/// The key of member `i` of a map.
+pub fn Doc.key(d: Doc, node: u64, i: u64) -> [u8] {
+    if d.nodes[node].a & 255 != MAP || i >= d.len(node) { return "" }
+    d.text_of(d.nodes[node].b + i * 2)
+}
+
+/// The value of a map's member with this key.
+pub fn Doc.get(d: Doc, node: u64, key: [u8]) -> Option<u64> {
+    if d.nodes[node].a & 255 != MAP { return .None }
+    for i in 0..d.len(node) { if std.bytes.eq(d.key(node, i), key) { return d.item(node, i) } }
+    .None
+}
+
+/// A string's text, or nothing for other values.
+pub fn Doc.text_of(d: Doc, node: u64) -> [u8] {
+    let n = d.nodes[node]
+    if n.a & 255 != PLAIN && n.a & 255 != ODD { return "" }
+    d.text.view_of()[n.b + 1..n.b + 1 + (n.a >> 8)]
+}
+
+pub fn Doc.int_of(d: Doc, node: u64) -> Option<i64> { if d.nodes[node].a == INT { .Some(d.nodes[node].b.to_i64()) } else { .None } }
+pub fn Doc.real_of(d: Doc, node: u64) -> Option<f64> {
+    let n = d.nodes[node]
+    if n.a == REAL { .Some(std.f64.from_bits(n.b)) } else if n.a == INT { .Some(n.b.to_i64().to_f64()) } else { .None }
+}
+pub fn Doc.bool_of(d: Doc, node: u64) -> Option<bool> { if d.nodes[node].a == TRUE { .Some(true) } else if d.nodes[node].a == FALSE { .Some(false) } else { .None } }
+
+/// No less than the bytes that `write` takes.
+@overflow(wrap)
+priv fn doc_size(d: Doc) -> u64 { d.used + d.odd * 6 + d.count * 28 + PAD }
+
+@inline(always) @overflow(wrap)
+priv fn put_text_node(d: Doc, n: Node, mut out: [u8], mut at: u64) {
+    if n.a & 255 == PLAIN {
+        // With its quotes.
+        let len = (n.a >> 8) + 2
+        let i = 0u64
+        loop {
+            std.simd.u8x32.store(std.simd.u8x32.load(d.text, n.b + i), mut out, at + i)
+            i += 32
+            if i >= len { break }
+        }
+        at += len
+    } else {
+        std.json.put_str_bytes(mut out, mut at, d.text.view_of()[n.b + 1..n.b + 1 + (n.a >> 8)])
+    }
+}
+
+/// Writes the document at `from`, and returns its end.
+@overflow(wrap)
+priv fn doc_write(d: Doc, mut out: [u8], from: u64, mut frames: Vec<u64>) -> u64 {
+    let at = from
+    // The nodes still to write in the list or map at hand, and what closes it.
+    let (i, end, close) = (0u64, 1u64, 0u8)
+    frames.clear()
+    loop {
+        if i == end {
+            if frames.is_empty() { return at - 1 }
+            // The comma after the last item becomes the end.
+            out[at - 1] = close
+            out[at] = ','
+            at += 1
+            let f = frames.pop() ?? 0
+            let g = frames.pop() ?? 0
+            i = f >> 8
+            close = (f & 255).to_u8()
+            end = g
+            continue
+        }
+        if close == '}' {
+            put_text_node(d, d.nodes[i], mut out, mut at)
+            out[at] = ':'
+            at += 1
+            i += 1
+        }
+        let n = d.nodes[i]
+        i += 1
+        let kind = n.a & 255
+        if kind == PLAIN || kind == ODD { put_text_node(d, n, mut out, mut at) }
+        else if kind == INT { put_signed(mut out, mut at, n.b.to_i64()) }
+        else if kind == REAL { std.json.put_f64(mut out, mut at, std.f64.from_bits(n.b)) }
+        else if kind >= LIST {
+            let c = if kind == MAP { '{' } else { '[' }
+            out[at] = c
+            at += 1
+            if n.a >> 8 != 0 {
+                frames.push(end)
+                frames.push(i << 8 | close.to_u64())
+                i = n.b
+                end = n.b + (n.a >> 8)
+                close = c + 2u8
+                continue
+            }
+            out[at] = c + 2u8
+            at += 1
+        } else {
+            std.bytes.store_u32_le_slice(mut out, at, if kind == NULL { 0x6c6c_756eu32 } else if kind == TRUE { 0x6575_7274u32 } else { 0x736c_6166u32 })
+            out[at + 4] = 'e'
+            at += if kind == FALSE { 5u64 } else { 4u64 }
+        }
+        out[at] = ','
+        at += 1
+    }
+}

@@ -1,0 +1,89 @@
+/// Answers that come later. Waits of the same length end in the order they began, so each length
+/// has a queue, and only the heads of the queues are compared.
+namespace paura
+
+/// A function given to `App.later`, for `Ctx.wait`.
+@derive(Copy)
+pub struct Later { priv i: u64 }
+
+@derive(Copy)
+priv struct Wait { due: i64, arg: i64, i: u32, turn: u32, run: u32, close: bool, head: bool }
+
+priv struct Queue {
+    ms: i64,
+    /// A ring whose size is a power of two.
+    at: Vec<Wait>,
+    first: u64 = 0,
+    n: u64 = 0,
+}
+
+priv struct Waits {
+    queues: Vec<Queue>,
+    /// The queue used last for each length, by its low bits.
+    index: [u32; 256] = [0; 256],
+    n: u64 = 0,
+}
+
+priv fn new_waits() -> Waits { Waits { queues: [] } }
+
+@overflow(wrap)
+priv fn waits_add(mut w: Waits, ms: i64, x: Wait) {
+    let slot = ms.to_u64() & 255
+    let q = w.index[slot].to_u64()
+    if q >= w.queues.len() || w.queues[q].ms != ms { q = find_queue(mut w, ms); w.index[slot] = q.to_u32() }
+    let size = w.queues[q].at.len()
+    if w.queues[q].n == size { grow_queue(mut w.queues[q]); size = w.queues[q].at.len() }
+    let i = (w.queues[q].first + w.queues[q].n) & (size - 1)
+    w.queues[q].at[i] = x
+    w.queues[q].n += 1
+    w.n += 1
+}
+
+/// The queue for `ms`, or one that is empty, or a new one.
+@inline(never)
+priv fn find_queue(mut w: Waits, ms: i64) -> u64 {
+    let free = w.queues.len()
+    for q in 0..w.queues.len() {
+        if w.queues[q].ms == ms { return q }
+        if w.queues[q].n == 0 { free = q }
+    }
+    if free == w.queues.len() { w.queues.push(Queue { ms, at: [] }) } else { w.queues[free].ms = ms }
+    free
+}
+
+@inline(never)
+priv fn grow_queue(mut q: Queue) {
+    let size = q.at.len()
+    let more: Vec<Wait> = Vec.with_capacity(most(size * 2, 16))
+    for i in 0..q.n { more.push(q.at[(q.first + i) & (size - 1)]) }
+    while more.len() < most(size * 2, 16) { more.push(Wait { due: 0, arg: 0, i: 0, turn: 0, run: 0, close: false, head: false }) }
+    q.at = move more
+    q.first = 0
+}
+
+/// When the first wait ends, or 0 when there is none.
+@inline(always)
+priv fn waits_next(w: Waits) -> i64 {
+    let due = 0i64
+    if w.n == 0 { return due }
+    for q in w.queues {
+        if q.n != 0 && (due == 0 || q.at[q.first].due < due) { due = q.at[q.first].due }
+    }
+    due
+}
+
+/// Takes one wait that ended by `now`.
+@inline(always) @overflow(wrap)
+priv fn waits_take(mut w: Waits, now: i64) -> Option<Wait> {
+    if w.n == 0 { return .None }
+    for q in 0..w.queues.len() {
+        if w.queues[q].n == 0 { continue }
+        let x = w.queues[q].at[w.queues[q].first]
+        if x.due > now { continue }
+        w.queues[q].first = (w.queues[q].first + 1) & (w.queues[q].at.len() - 1)
+        w.queues[q].n -= 1
+        w.n -= 1
+        return .Some(x)
+    }
+    .None
+}

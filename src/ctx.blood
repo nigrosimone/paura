@@ -1,0 +1,311 @@
+/// What a handler is given: the request it answers and the response it writes.
+namespace paura
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Json, Html, Bytes }
+
+/// Room left before a body for its head, so that a body is written where it is sent from.
+priv const HEAD_ROOM: u64 = 512
+priv const MAX_PARAMS: u64 = 8
+
+pub struct Ctx {
+    /// The request's bytes, readable for [[PAD]] bytes past them.
+    priv inp: Vec<u8>,
+    priv h: Head = Head {},
+    priv params: [u32; 16] = [0; 16],
+    priv nparams: u64 = 0,
+    /// Responses not sent yet. `Vec.len` is the room there is, `at` the end of what is written.
+    priv out: Vec<u8>,
+    priv at: u64 = 0,
+    /// Where the body of the response being written starts.
+    priv from: u64 = 0,
+    priv code: u16 = 200,
+    priv kind: Kind = Kind.Text,
+    priv shut: bool = false,
+    priv extra: Vec<u8>,
+    /// Milliseconds until the answer goes on, or -1.
+    priv wait_ms: i64 = -1i64,
+    priv wait_run: u32 = 0,
+    priv wait_arg: i64 = 0,
+    priv coding: Coding = Coding.Plain,
+    /// The handler does not want its body changed.
+    priv as_is: bool = false,
+    /// Made when the first response is compressed.
+    priv brotli: Vec<Brotli> = [],
+    priv gzip: Vec<std.compress.deflate.CompressScratch> = [],
+    priv packed: Vec<u8> = [],
+    /// The open lists and maps of a document being written.
+    priv frames: Vec<u64> = [],
+    priv heads: [u8; 512] = [0; 512],
+    priv head_lens: [u64; 4] = [0; 4],
+}
+
+pub fn Ctx.method(c: Ctx) -> Method { c.h.method }
+pub fn Ctx.path(c: Ctx) -> [u8] { c.inp[c.h.path..c.h.path_end] }
+pub fn Ctx.query(c: Ctx) -> [u8] { c.inp[c.h.query..c.h.query_end] }
+pub fn Ctx.body(c: Ctx) -> [u8] { c.inp[c.h.body..c.h.body_end] }
+
+/// The value of the first field with this name, given in lower case.
+pub fn Ctx.header(c: Ctx, name: [u8]) -> Option<[u8]> {
+    let b: [u8] = c.inp
+    let at = c.h.fields
+    while at < c.h.fields_end {
+        let eol = scan_line(b, at, c.h.fields_end)
+        if at + name.len < eol && b[at + name.len] == ':' && name_is(b, at, name) {
+            let s = at + name.len + 1
+            let e = eol
+            while s < e && (b[s] == ' ' || b[s] == 9u8) { s += 1 }
+            while e > s && (b[e - 1] == ' ' || b[e - 1] == 9u8) { e -= 1 }
+            return .Some(b[s..e])
+        }
+        at = eol + 2
+    }
+    .None
+}
+
+/// A decimal integer that fills `b[from..end]`, or `.None`.
+@inline(always) @overflow(wrap)
+priv fn read_int(b: [u8], from: u64, end: u64) -> Option<i64> {
+    let at = from
+    let neg = at < end && b[at] == '-'
+    if neg { at += 1 }
+    if at >= end || end - at > 18 { return .None }
+    let n = 0u64
+    while at < end {
+        let d = b[at] - 48u8
+        if d > 9u8 { return .None }
+        n = n * 10 + d.to_u64()
+        at += 1
+    }
+    .Some(if neg { 0i64 - n.to_i64() } else { n.to_i64() })
+}
+
+/// The query parameter `name` as an integer.
+@overflow(wrap)
+pub fn Ctx.query_int(c: Ctx, name: [u8]) -> Option<i64> {
+    let b: [u8] = c.inp
+    let end = c.h.query_end
+    let at = c.h.query
+    while at < end {
+        let k = 0u64
+        while k < name.len && b[at + k] == name[k] { k += 1 }
+        let v = at + k
+        let e = v
+        while e < end && b[e] != '&' { e += 1 }
+        if k == name.len && v < end && b[v] == '=' { return read_int(b, v + 1, e) }
+        at = e + 1
+    }
+    .None
+}
+
+/// The path parameter `i`, in the order of the pattern.
+pub fn Ctx.param(c: Ctx, i: u64) -> [u8] {
+    if i >= c.nparams { return "" }
+    c.inp[c.params[i * 2].to_u64()..c.params[i * 2 + 1].to_u64()]
+}
+
+pub fn Ctx.param_int(c: Ctx, i: u64) -> Option<i64> {
+    let p = c.param(i)
+    read_int(p, 0, p.len)
+}
+
+/// The body as an integer.
+pub fn Ctx.body_int(c: Ctx) -> Option<i64> { read_int(c.inp, c.h.body, c.h.body_end) }
+
+pub fn Ctx.status(mut c: Ctx, code: u16) { c.code = code }
+pub fn Ctx.content(mut c: Ctx, kind: Kind) { c.kind = kind }
+/// Closes the connection after this response.
+pub fn Ctx.close(mut c: Ctx) { c.shut = true }
+
+/// Leaves the request for `ms` milliseconds without holding the worker. Then `then` is called with
+/// `arg` and writes the answer. The request's own bytes are gone by then.
+pub fn Ctx.wait(mut c: Ctx, ms: i64, then: Later, arg: i64) {
+    c.wait_ms = if ms < 0i64 { 0i64 } else if ms > 1_000_000_000i64 { 1_000_000_000i64 } else { ms }
+    c.wait_run = then.i.to_u32()
+    c.wait_arg = arg
+}
+
+/// Adds a response field. A name or value with a control byte in it is left out.
+pub fn Ctx.set_header(mut c: Ctx, name: [u8], value: [u8]) {
+    for b in name { if b <= ' ' || b == ':' || b >= 127u8 { return } }
+    for b in value { if b < ' ' && b != 9u8 { return } }
+    if (name.len == 16 && name_is(name, 0, "content-encoding")) || (name.len == 13 && name_is(name, 0, "cache-control") && has_token(value, 0, value.len, "no-transform")) { c.as_is = true }
+    c.extra.push_bytes(name)
+    c.extra.push_bytes(": ")
+    c.extra.push_bytes(value)
+    c.extra.push_bytes("\r\n")
+}
+
+/// Makes room for `n` more bytes of output, and for a vector past them.
+@inline(always)
+priv fn Ctx.room(mut c: Ctx, n: u64) {
+    if c.at + n + PAD > c.out.len() { c.grow_out(n) }
+}
+
+@inline(never)
+priv fn Ctx.grow_out(mut c: Ctx, n: u64) {
+    let want = most(c.out.len() * 2, c.at + n + PAD)
+    c.out.resize_u8(want, 0u8)
+}
+
+/// Appends to the body.
+pub fn Ctx.write(mut c: Ctx, bytes: [u8]) {
+    c.room(bytes.len)
+    let at = c.at
+    let _ = std.slice.copy_bytes(mut c.out.slice_mut(at, at + bytes.len), bytes)
+    c.at = at + bytes.len
+}
+
+/// Appends the request's body to the answer.
+@overflow(wrap)
+pub fn Ctx.write_body(mut c: Ctx) {
+    let n = c.h.body_end - c.h.body
+    c.room(n)
+    let at = c.at
+    let _ = std.slice.copy_bytes(mut c.out.slice_mut(at, at + n), c.inp.view_of()[c.h.body..c.h.body_end])
+    c.at = at + n
+}
+
+/// Appends a decimal integer to the body.
+@overflow(wrap)
+pub fn Ctx.write_int(mut c: Ctx, v: i64) {
+    c.room(24)
+    let u = v.to_u64()
+    if v < 0i64 {
+        c.out[c.at] = '-'
+        c.at += 1
+        u = 0u64 - u
+    }
+    let at = c.at
+    if u < 10 { c.out[at] = 48u8 + u.to_u8(); c.at = at + 1; return }
+    c.at = std.text.write_decimal(mut c.out, at, u)
+}
+
+/// Answers with `x` as JSON.
+@inline
+pub fn Ctx.json<T: ToJson>(mut c: Ctx, x: T) {
+    c.kind = Kind.Json
+    c.room(ToJson.json_size(x))
+    let at = c.at
+    ToJson.json_put(x, mut c.out, mut at)
+    c.at = at
+}
+
+/// Reads the body as JSON into `d`. False when it is not JSON.
+pub fn Ctx.read_json(mut c: Ctx, mut d: Doc) -> bool { d.read(mut c.inp, c.h.body, c.h.body_end) }
+
+/// Answers with a document.
+pub fn Ctx.write_json(mut c: Ctx, d: Doc) {
+    c.kind = Kind.Json
+    c.room(doc_size(d))
+    let at = c.at
+    c.at = doc_write(d, mut c.out, at, mut c.frames)
+}
+
+/// Starts a response: its body goes [[HEAD_ROOM]] past the end of the output.
+@inline(always)
+priv fn begin_response(mut c: Ctx) {
+    c.room(HEAD_ROOM + 64)
+    c.at += HEAD_ROOM
+    c.from = c.at
+    c.code = 200
+    c.kind = Kind.Text
+    c.coding = Coding.Plain
+    c.as_is = false
+    c.wait_ms = -1i64
+    c.extra.clear()
+}
+
+@inline(always)
+priv fn kind_index(k: Kind) -> u64 { match k { .Text => 0, .Json => 1, .Html => 2, .Bytes => 3 } }
+
+@inline(always) @overflow(wrap)
+priv fn digits10(n: u64) -> u64 {
+    if n < 10 { 1 } else if n < 100 { 2 } else if n < 1000 { 3 } else if n < 10000 { 4 } else if n < 100000 { 5 } else { std.text.decimal_len(n) }
+}
+
+/// Puts the head right before the body, and returns where the response starts. `prev` is the end
+/// of the response before it when they go out in one send, or 0.
+@inline(always) @overflow(wrap)
+priv fn finish_response(mut c: Ctx, prev: u64) -> u64 {
+    if c.code != 200u16 || c.shut || !c.extra.is_empty() || c.h.method == Method.Head { return c.finish_full(prev) }
+    let len = c.at - c.from
+    let k = kind_index(c.kind)
+    let hl = c.head_lens[k]
+    let d = digits10(len)
+    let e = coding_index(c.coding)
+    let start = c.from - (hl + d + 4 + CODING_LEN[e])
+    let row = k * HEAD_ROW
+    std.simd.u8x32.store(std.simd.u8x32.load(c.heads, row), mut c.out, start)
+    std.simd.u8x32.store(std.simd.u8x32.load(c.heads, row + 32), mut c.out, start + 32)
+    // The rows are 96 to 109 bytes long. The body starts at or after `start + hl + 5`.
+    std.simd.u8x32.store(std.simd.u8x32.load(c.heads, row + hl - 32), mut c.out, start + hl - 32)
+    std.simd.u8x16.store(std.simd.u8x16.load(c.heads, row + 64), mut c.out, start + 64)
+    if d == 1 { c.out[start + hl] = 48u8 + len.to_u8() } else { let _ = std.text.write_decimal(mut c.out, start + hl, len) }
+    std.bytes.store_u32_le_slice(mut c.out, c.from - 4, 0x0a0d_0a0du32)
+    if e != 0 {
+        std.bytes.store_u16_le_slice(mut c.out, start + hl + d, 0x0a0du16)
+        put_coding(mut c.out, start + hl + d + 2, e)
+    }
+    if prev == 0 { return start }
+    c.close_gap(start, prev)
+    prev
+}
+
+/// Moves a response down to the end of the one before it.
+@inline(never)
+priv fn Ctx.close_gap(mut c: Ctx, start: u64, to: u64) {
+    let n = c.at - start
+    std.slice.copy_within(mut c.out, to, start, n)
+    c.at = to + n
+}
+
+priv fn reason(code: u16) -> str {
+    match code {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect",
+        308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long",
+        415 => "Unsupported Media Type", 417 => "Expectation Failed", 422 => "Unprocessable Content", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented",
+        503 => "Service Unavailable", 505 => "HTTP Version Not Supported", _ => "Unknown",
+    }
+}
+
+/// Any response but the plain 200: its head is built apart and set before the body.
+@inline(never)
+priv fn Ctx.finish_full(mut c: Ctx, prev: u64) -> u64 {
+    let empty = c.code == 204u16 || c.code == 304u16
+    let len = c.at - c.from
+    let head: Vec<u8> = Vec.with_capacity_u8(256 + c.extra.len())
+    head.push_bytes("HTTP/1.1 ")
+    head.push_bytes("${c.code}")
+    head.push_bytes(" ")
+    head.push_bytes(reason(c.code))
+    let row = kind_index(c.kind) * HEAD_ROW
+    let hl = c.head_lens[kind_index(c.kind)]
+    // From the CR after "HTTP/1.1 200 OK": Content-Type and Date, then Content-Length.
+    let to = if empty { hl - 16 } else { hl }
+    head.push_bytes(c.heads[row + 15..row + to])
+    if !empty { head.push_bytes("$len"); head.push_bytes("\r\n") }
+    let e = coding_index(c.coding)
+    let coding: [u8] = CODING_TEXT[e]
+    head.push_bytes(coding[0..CODING_LEN[e]])
+    head.push_bytes(c.extra)
+    if c.shut { head.push_bytes("Connection: close\r\n") }
+    head.push_bytes("\r\n")
+    if empty || c.h.method == Method.Head { c.at = c.from }
+    let n = c.at - c.from
+    let base = c.from - HEAD_ROOM
+    let start = c.from - least(head.len(), c.from)
+    if head.len() > HEAD_ROOM {
+        c.room(head.len())
+        std.slice.copy_within(mut c.out, base + head.len(), c.from, n)
+        start = base
+        c.at = base + head.len() + n
+    }
+    let _ = std.slice.copy_bytes(mut c.out.slice_mut(start, start + head.len()), head)
+    if prev == 0 { return start }
+    c.close_gap(start, prev)
+    prev
+}
