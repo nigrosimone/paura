@@ -55,6 +55,15 @@ def calm(cs, secs):
         done += 1; bad += not ok
     return done, bad
 
+# A server where a worker takes no more connections once it has MOST.
+if os.environ.get("MOST"):
+    most = int(os.environ["MOST"]); cs = [conn() for _ in range(300)]; was = spread()
+    for _n in range(8):
+        done, bad = calm(cs, 1); now = spread()
+        if bad or now[1] >= most - 2: break
+    check("crowd: all answers", bad == 0, f"{done} requests"); check("crowd: two workers are full, none has more", now[1] >= most - 2 and now[0] <= max(most, was[0]) and sum(now) == 300, f"{was} {now}")
+    sys.exit(fails != 0)
+
 cs = [conn() for _ in range(64)]
 for c in cs: c.sendall(ask(1)); answer(c, 1)
 first = spread(); check("64 connections, all workers", sum(first) == 64 and len(first) == N, first)

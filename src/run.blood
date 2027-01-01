@@ -14,6 +14,9 @@ pub struct Settings {
     batch: u64 = 16,
     /// With little to do, move the connections to few workers, and back when there is more.
     gather: bool = true,
+    /// A worker with this many connections takes no more from the others: with all of a big crowd on
+    /// few threads, too many wait each time that one of them is late.
+    gather_most: u64 = 32_768,
     /// A batch of this many responses or more goes out in one call, through io_uring. 0 for never.
     ring_from: u64 = 3,
     /// A second port, with TLS, and its certificate chain and key in PEM files. 0 for none.

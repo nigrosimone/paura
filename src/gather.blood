@@ -21,7 +21,7 @@ priv const CALM: u64 = 2
 priv const TRIES: u64 = 8
 /// Connections that move in one turn. A message takes 253 descriptors at most.
 priv const CHUNK: u64 = 250
-/// Words between two loads, so that they are on cache lines of their own.
+/// Words for each worker, on cache lines of its own: its load, then how many connections it has.
 priv const STRIDE: u64 = 16
 
 priv struct Board {
@@ -106,20 +106,23 @@ priv fn take_fds(at: i32, mut fds: Vec<i32>, mut notes: Vec<u32>) -> Option<u64>
 @inline(always)
 priv fn load_of(b: Board, i: u64) -> u64 { b.load[i * STRIDE].load(std.sync.Ordering.Relaxed) }
 
-/// Adds `more` to a worker's load if it stays within `top`. The worker's next measure replaces it.
-priv fn reserve_load(b: Board, i: u64, more: u64, top: u64) -> bool {
-    if b.load[i * STRIDE].fetch_add(more, std.sync.Ordering.Relaxed) + more <= top { return true }
-    let _ = b.load[i * STRIDE].fetch_sub(more, std.sync.Ordering.Relaxed)
+@inline(always)
+priv fn count_of(b: Board, i: u64) -> u64 { b.load[i * STRIDE + 1].load(std.sync.Ordering.Relaxed) }
+
+/// Adds `more` to a word of the board if it stays within `top`. The worker's next measure replaces it.
+priv fn reserve(b: Board, at: u64, more: u64, top: u64) -> bool {
+    if b.load[at].fetch_add(more, std.sync.Ordering.Relaxed) + more <= top { return true }
+    let _ = b.load[at].fetch_sub(more, std.sync.Ordering.Relaxed)
     false
 }
 
-/// The busiest other worker with room for `load` or a good part of it. Of two that are alike the
-/// first one stays, or they would swap their connections.
-priv fn find_busier(b: Board, me: u64, load: u64) -> Option<u64> {
+/// The busiest other worker with room for `load` or a good part of it, and with less than `crowd`
+/// connections. Of two that are alike the first one stays, or they would swap their connections.
+priv fn find_busier(b: Board, me: u64, load: u64, crowd: u64) -> Option<u64> {
     let best = me
     let top = 0u64
     for i in 0..b.n {
-        if i == me { continue }
+        if i == me || count_of(b, i) >= crowd { continue }
         let l = load_of(b, i)
         if l > top && l + least(load, STEP) <= FULL && (l > load || (l == load && i < me)) { best = i; top = l }
     }

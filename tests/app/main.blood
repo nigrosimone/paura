@@ -25,6 +25,7 @@ pub fn main() {
         if std.sys.Env.var("PAURA_BATCH") is .Some(_) { set.batch = 1 }
         if std.sys.Env.var("PAURA_KTLS") is .Some(_) { set.kernel_tls = false }
         if std.sys.Env.var("PAURA_GATHER") is .Some(_) { set.gather = false }
+        if (std.sys.Env.var("PAURA_MOST") ?? "") != "" { set.gather_most = number([std.sys.Env.var("PAURA_MOST") ?? ""], 0, 0) }
         if std.sys.Env.var("PAURA_RING") is .Some(_) { set.ring_from = 0 }
         let items = load(std.sys.Env.var("DATASET_PATH") ?? "/data/dataset.json")
         let dir = std.sys.Env.var("FILES") ?? "."

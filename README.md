@@ -101,7 +101,7 @@ There is no HTTP/2 and no WebSocket. A request is read all before the handler, a
 - One thread for each CPU, with its own epoll loop and its own `SO_REUSEPORT` listeners.
 - The ready sockets are served in the order of the CPU their client sends from (`SO_INCOMING_CPU`), so a client with many connections wakes up one time and not one for each answer.
 - The handlers of a batch run first, then the answers go out. A batch of 3 or more uses one `io_uring` call, if the kernel allows it.
-- With little load, the workers move their connections to a few of them, because a CPU that wakes up for one request is expensive. A worker that is full gives a part back.
+- With little load, the workers move their connections to a few of them, because a CPU that wakes up for one request is expensive. A worker that is full gives a part back, and one with 32768 connections takes no more.
 
 Every one of these can be turned off in [Settings](src/run.blood).
 

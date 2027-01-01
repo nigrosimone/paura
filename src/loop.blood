@@ -99,6 +99,8 @@ priv struct Worker {
     ticks: u64,
     waits: Waits,
     me: u64,
+    /// With this many connections a worker takes no more.
+    crowd: u64,
     /// When the measure of the load began, and the CPU time of this thread then.
     since: i64,
     spent: i64,
@@ -219,6 +221,7 @@ priv fn Worker.weigh(mut w: Worker, b: Board) needs { Kernel } {
     let wall = w.since - since
     let load = if w.count == 0 { 0 } else { ((w.spent - spent) * 1000 / most_i64(wall, 1)).to_u64() }
     b.load[w.me * STRIDE].store(load, std.sync.Ordering.Relaxed)
+    b.load[w.me * STRIDE + 1].store(w.count, std.sync.Ordering.Relaxed)
     w.calm = if wall <= QUIET && load <= w.last + w.last / 4 + STEP / 5 { w.calm + 1 } else { 0 }
     w.last = load
     if wall > QUIET || w.giving() || w.count == 0 { return }
@@ -229,12 +232,17 @@ priv fn Worker.weigh(mut w: Worker, b: Board) needs { Kernel } {
 priv fn Worker.choose_heir(mut w: Worker, b: Board, load: u64) -> bool {
     if load < FULL {
         if w.calm < CALM { return true }
-        let .Some(to) = find_busier(b, w.me, load) else { return true }
+        let .Some(to) = find_busier(b, w.me, load, w.crowd) else { return true }
         let part = least(load, FULL - least(load_of(b, to), FULL))
-        if (part == 0 && load != 0) || !reserve_load(b, to, part, FULL) { return false }
+        let n = if part == load { w.count } else { most(w.count * part / load, 1) }
+        let room = w.crowd - least(count_of(b, to), w.crowd)
+        if (part == 0 && load != 0) || room == 0 { return false }
+        if n > room { n = room; part = load * n / w.count }
+        if !reserve(b, to * STRIDE + 1, n, w.crowd) { return false }
+        if !reserve(b, to * STRIDE, part, FULL) { let _ = b.load[to * STRIDE + 1].fetch_sub(n, std.sync.Ordering.Relaxed); return false }
         let _ = b.load[w.me * STRIDE].fetch_sub(part, std.sync.Ordering.Relaxed)
         w.heir = to
-        w.give = if part == load { w.count } else { most(w.count * part / load, 1) }
+        w.give = n
     } else if load >= HIGH && w.count > 1 {
         let to = find_idler(b, w.me)
         let room = load_of(b, to)
@@ -242,7 +250,7 @@ priv fn Worker.choose_heir(mut w: Worker, b: Board, load: u64) -> bool {
         let part = (load - room) / 2
         // A full worker does not know how much more it had to do: nobody else adds to the heir
         // before its next measure.
-        if !reserve_load(b, to, most(part, FULL - least(room, FULL)), HIGH) { return false }
+        if !reserve(b, to * STRIDE, most(part, FULL - least(room, FULL)), HIGH) { return false }
         w.heir = to
         w.give = most(w.count * part / load, 1)
     }
@@ -865,7 +873,7 @@ priv fn serve_loop<S>(settings: Settings, tls: u64, b: Board, inbox: Vec<std.syn
         c: Ctx { inp: Vec.zeroed_u8(RECV + PAD), out: Vec.zeroed_u8(262_144), extra: [] },
         conns: [], free: 0, count: 0, parts: [Part.new()], spare: [], held: [Held { i: 0, from: 0, to: 0, shut: false }; 16], nheld: 0,
         ring: if settings.ring_from == 0 { no_ring() } else { open_ring() }, ring_from: most(settings.ring_from, 1), turn: 0, ticks: 0, waits: new_waits(),
-        me, since: monotonic(), spent: clock_ns(3), last: 0, calm: 0, heir: 0, give: 0, give_at: 0, sent_off: [], notes: [], files: [], parcels: [],
+        me, crowd: most(settings.gather_most, 1), since: monotonic(), spent: clock_ns(3), last: 0, calm: 0, heir: 0, give: 0, give_at: 0, sent_off: [], notes: [], files: [], parcels: [],
     }
     w.set_date()
     let events: Vec<u32> = Vec.filled(MAX_EVENTS * EVENT_WORDS, 0u32)
