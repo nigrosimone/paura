@@ -2,7 +2,8 @@
 // load PORT PATH -t threads -c connections -d seconds -r requests per connection (0 for no end)
 //      -i interval in ms: one request per connection every interval, spread evenly (0 for closed loop)
 //      -a addresses from 127.0.0.1   -s 1 for TLS   -b bytes of a random body to POST, which must come back
-// Prints: requests, connections, errors, mean us, p50 us, p99 us, seconds. Latency counts from when a request was due.
+// Prints: requests, connections, errors, mean us, p50 us, p99 us, seconds, late. Latency counts from when a request was due.
+// Late: requests not sent at their time, because the answer before them had not come. They are in no other number.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -22,7 +23,7 @@
 static int port, nt = 4, nc = 64, per = 0, addrs = 1; static double secs = 2, every = 0; static char *req; static int reqn, body, tls, headn; static SSL_CTX *ctx;
 static volatile int go, stop; static int up;
 typedef struct { int fd, left, id, got; int64_t t; char wait; SSL *ssl; } C;
-typedef struct { pthread_t th; int n, first; uint64_t reqs, conns, errs, sum; uint32_t *hist; } T;
+typedef struct { pthread_t th; int n, first; uint64_t reqs, conns, errs, sum, late; uint32_t *hist; } T;
 enum { BINS = 200000, STEP = 5000 };  // 5 us each, up to 1 s
 static void mark(void) { char *m = getenv("MARK"); if (m && system(m)) exit(4); }
 static int64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
@@ -41,7 +42,7 @@ static void *work(void *p) {
   if (!iv) for (int i = 0; i < t->n; i++) { c[i].t = now(); fire(t, &c[i]); }
   while (!stop) {
     struct timespec w = {0, 50000000}; int64_t n0 = now();
-    if (iv) { while (due <= n0) { C *x = &c[at]; if (x->fd >= 0) { if (x->wait) t->errs++; else { x->t = due; fire(t, x); } } at = (at + 1) % t->n; due = t0 + ++k * gap; } int64_t l = due - n0; if (l < w.tv_nsec) w.tv_nsec = l > 0 ? l : 0; }
+    if (iv) { while (due <= n0) { C *x = &c[at]; if (x->fd >= 0) { if (x->wait) t->late++; else { x->t = due; fire(t, x); } } at = (at + 1) % t->n; due = t0 + ++k * gap; } int64_t l = due - n0; if (l < w.tv_nsec) w.tv_nsec = l > 0 ? l : 0; }
     int n = epoll_pwait2(ep, ev, 256, &w, 0);
     for (int i = 0; i < n; i++) { C *x = ev[i].data.ptr; ssize_t r; again: r = tls ? SSL_read(x->ssl, buf, sizeof buf) : recv(x->fd, buf, sizeof buf, 0);
       if (tls && r <= 0 && SSL_get_error(x->ssl, r) == SSL_ERROR_WANT_READ) continue;  // a session ticket
@@ -65,6 +66,6 @@ int main(int n, char **v) {
   for (int i = 0; i < nt; i++) { t[i].n = nc / nt + (i < nc % nt); t[i].first = f; f += t[i].n; t[i].hist = calloc(BINS, 4); pthread_create(&t[i].th, 0, work, &t[i]); }
   while (up < nt) usleep(1000);
   usleep(every ? 300000 : 0); mark(); int64_t a = now(); go = 1; usleep(secs * 1e6); mark(); double s = (now() - a) / 1e9; stop = 1;
-  uint64_t r = 0, co = 0, e = 0, su = 0, seen = 0, p50 = 0, p99 = 0; for (int i = 0; i < nt; i++) { pthread_join(t[i].th, 0); r += t[i].reqs; co += t[i].conns; e += t[i].errs; su += t[i].sum; }
+  uint64_t r = 0, co = 0, e = 0, su = 0, la = 0, seen = 0, p50 = 0, p99 = 0; for (int i = 0; i < nt; i++) { pthread_join(t[i].th, 0); r += t[i].reqs; co += t[i].conns; e += t[i].errs; su += t[i].sum; la += t[i].late; }
   for (int b = 0; b < BINS; b++) { for (int i = 0; i < nt; i++) seen += t[i].hist[b]; if (!p50 && seen * 2 >= r) p50 = b + 1; if (!p99 && seen * 100 >= r * 99) { p99 = b + 1; break; } }
-  printf("%lu %lu %lu %.1f %lu %lu %.3f\n", r, co, e, r ? su / 1e3 / r : 0, p50 * STEP / 1000, p99 * STEP / 1000, s); }
+  printf("%lu %lu %lu %.1f %lu %lu %.3f %lu\n", r, co, e, r ? su / 1e3 / r : 0, p50 * STEP / 1000, p99 * STEP / 1000, s, la); }

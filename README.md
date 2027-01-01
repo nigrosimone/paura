@@ -105,6 +105,37 @@ There is no HTTP/2 and no WebSocket. A request is read all before the handler, a
 
 Every one of these can be turned off in [Settings](src/run.blood).
 
+## Benchmark
+
+From [HttpArena](https://http-arena.com), on 2026-12-31, with commit `7db58fd`. The server had 32 cores with 2 threads each. It is the run of [this pull request](https://github.com/http-arena/HttpArena/pull/2249#issuecomment-8267396718), which waits for the review, so these numbers are not on the board yet.
+
+| Profile | Connections | Requests/s |
+|---|---|---|
+| baseline | 4,096 | 4,416,878 |
+| limited-conn | 4,096 | 2,781,675 |
+| async | 32,000 | 2,950,626 |
+| json | 4,096 | 565,506 |
+| json-comp | 4,096 | 1,127,213 |
+| json-tls | 4,096 | 1,833,457 |
+
+In the others the rate is fixed, and what counts is the cost of a request and its latency.
+
+| Profile | Connections | Requests/s | CPU for a request | Mean | p99 |
+|---|---|---|---|---|---|
+| latency-10k | 1,024 | 9,981 | 15.4 us | 61 us | 96 us |
+| latency-1m | 1,024 | 997,874 | 15.6 us | 93 us | 179 us |
+| connections-1m | 1,000,000 | 249,955 | 18.2 us | 98 us | 442 us |
+| 8gbit | 512 | 49,442 | 31.7 us | 88 us | 164 us |
+
+The same kinds of load, in small, on your machine:
+
+```sh
+tests/build.sh
+tests/bench.sh 2    # the number of workers, the other CPUs are for the client
+```
+
+It is good to compare two versions. The numbers are not comparable with the arena: the machine is another one and this build has no PGO.
+
 ## Tests
 
 ```sh
