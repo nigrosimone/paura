@@ -101,9 +101,10 @@ priv fn begin_file(mut w: Worker, i: u64) -> bool needs { Kernel } {
     w.files.push(Sending { i: i.to_u32(), fd: w.c.fd, at: 0, left: w.c.left })
     w.c.fd = -1i32
     w.c.left = 0
-    w.conns[i].file = true
+    let p = own_part(mut w, i)
+    w.parts[p].file = true
+    w.parts[p].shut = w.c.shut
     w.conns[i].ready = true
-    w.conns[i].shut = w.c.shut
     true
 }
 
@@ -118,18 +119,19 @@ priv fn end_file(mut w: Worker, i: u64) needs { Kernel } {
     let k = file_of(w, i)
     let _ = Kernel.close(w.files[k].fd)
     let _ = w.files.swap_remove(k) catch { _ => return }
-    w.conns[i].file = false
+    w.parts[part_of(w, i)].file = false
 }
 
 /// Reads the next part into `tx`. False when the file has become shorter.
 priv fn next_part(mut w: Worker, i: u64) -> bool needs { Kernel } {
     let k = file_of(w, i)
     let x = w.files[k]
-    w.conns[i].tx.resize_u8(least(x.left, PART), 0u8)
-    w.conns[i].sent = 0
-    let n = try { Kernel.pread(x.fd, mut w.conns[i].tx, x.at.to_i64())?.to_u64() } catch { std.os.Errno { .. } => 0 }
+    let p = part_of(w, i)
+    w.parts[p].tx.resize_u8(least(x.left, PART), 0u8)
+    w.parts[p].sent = 0
+    let n = try { Kernel.pread(x.fd, mut w.parts[p].tx, x.at.to_i64())?.to_u64() } catch { std.os.Errno { .. } => 0 }
     if n == 0 { return false }
-    w.conns[i].tx.truncate(n)
+    w.parts[p].tx.truncate(n)
     w.files[k].at = x.at + n
     w.files[k].left = x.left - n
     if x.left == n { end_file(mut w, i) }

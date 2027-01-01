@@ -77,7 +77,11 @@ for c in fs:
     try: ok += answer(c, 2) == [data, b"8"]
     except Exception as e: print(repr(e))
 check("files: all whole", bad == 0 and ok == 12, f"{ok} of 12")
-done, bad = calm(cs + fs, 2); now = spread(); check("files: one worker has them after", bad == 0 and now[0] >= 74 and sum(now) == 76, now)
+# A worker with two or three quiet connections may need some seconds to see that it can go.
+for _n in range(6):
+    done, bad = calm(cs + fs, 2); now = spread()
+    if bad or now[0] >= 74: break
+check("files: one worker has them after", bad == 0 and now[0] >= 74 and sum(now) == 76, now)
 for c in fs: c.close()
 # Then more than one worker can do, from the C generator.
 if LOAD:

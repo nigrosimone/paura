@@ -32,8 +32,9 @@ priv struct Board {
     mail: Vec<i32>,
 }
 
-/// Connections on their way, with the worker that sent them.
-priv struct Parcel { from: u64, conns: Vec<Conn> }
+/// Parts of connections on their way, with the worker that sent them. Most have none, and then the
+/// letter with the descriptors is all that goes.
+priv struct Parcel { from: u64, parts: Vec<Part> }
 
 priv fn new_board(n: u64) -> Board needs { Kernel } fails { std.os.Errno } {
     let mail: Vec<i32> = []
@@ -56,11 +57,13 @@ priv fn own_table() needs { Kernel } {
     let _ = Kernel.close_range(0xffff_ffff, 0xffff_ffff, 2)
 }
 
-/// A msghdr, its one iovec, the 8 bytes that say who sends, and the control message.
+/// A msghdr, its one iovec, the 8 bytes that say who sends, a note of 4 bytes for each descriptor,
+/// and the control message.
 priv const IOV: u64 = 56
 priv const WHO: u64 = 72
-priv const CONTROL: u64 = 80
-priv const FDS: u64 = 96
+priv const NOTES: u64 = 80
+priv const CONTROL: u64 = NOTES + 4 * CHUNK
+priv const FDS: u64 = CONTROL + 16
 
 priv fn new_letter() -> Vec<u8> needs { Kernel } {
     let m: Vec<u8> = Vec.zeroed_u8(FDS + 4 * CHUNK)
@@ -69,33 +72,34 @@ priv fn new_letter() -> Vec<u8> needs { Kernel } {
     std.bytes.store_u64_le_slice(mut m, 24, 1)
     std.bytes.store_u64_le_slice(mut m, 32, at + CONTROL)
     std.bytes.store_u64_le_slice(mut m, IOV, at + WHO)
-    std.bytes.store_u64_le_slice(mut m, IOV + 8, 8)
+    std.bytes.store_u64_le_slice(mut m, IOV + 8, 8 + 4 * CHUNK)
     m
 }
 
 /// Sends the descriptors. False when the other side has no room now.
-priv fn send_fds(to: i32, from: u64, fds: Vec<i32>) -> bool needs { Kernel } {
+priv fn send_fds(to: i32, from: u64, fds: Vec<i32>, notes: Vec<u32>) -> bool needs { Kernel } {
     let m = new_letter()
     let size = 16 + 4 * fds.len()
     std.bytes.store_u64_le_slice(mut m, 40, size)
+    std.bytes.store_u64_le_slice(mut m, IOV + 8, 8 + 4 * notes.len())
     std.bytes.store_u64_le_slice(mut m, WHO, from)
     std.bytes.store_u64_le_slice(mut m, CONTROL, size)
     // SOL_SOCKET, SCM_RIGHTS.
     std.bytes.store_u32_le_slice(mut m, CONTROL + 8, 1)
     std.bytes.store_u32_le_slice(mut m, CONTROL + 12, 1)
-    for k in 0..fds.len() { std.bytes.store_u32_le_slice(mut m, FDS + 4 * k, fds[k].to_u32()) }
+    for k in 0..fds.len() { std.bytes.store_u32_le_slice(mut m, FDS + 4 * k, fds[k].to_u32()); std.bytes.store_u32_le_slice(mut m, NOTES + 4 * k, notes[k]) }
     let n = try { Kernel.sendmsg(to, mut m, MSG_NOSIGNAL)? } catch { std.os.Errno { .. } => 0i64 }
     n > 0i64
 }
 
-/// One message: who sent it, and the descriptors.
-priv fn take_fds(at: i32, mut fds: Vec<i32>) -> Option<u64> needs { Kernel } {
+/// One message: who sent it, the descriptors and their notes.
+priv fn take_fds(at: i32, mut fds: Vec<i32>, mut notes: Vec<u32>) -> Option<u64> needs { Kernel } {
     let m = new_letter()
     std.bytes.store_u64_le_slice(mut m, 40, 16 + 4 * CHUNK)
     let n = try { Kernel.recvmsg(at, mut m, 0)? } catch { std.os.Errno { .. } => 0i64 }
     if n <= 0i64 { return .None }
     let have = (std.bytes.load_u64_le(m, CONTROL) - 16) / 4
-    for k in 0..have { fds.push(std.bytes.load_u32_le(m, FDS + 4 * k).to_i32()) }
+    for k in 0..have { fds.push(std.bytes.load_u32_le(m, FDS + 4 * k).to_i32()); notes.push(std.bytes.load_u32_le(m, NOTES + 4 * k)) }
     .Some(std.bytes.load_u64_le(m, WHO))
 }
 

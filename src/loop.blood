@@ -12,6 +12,9 @@ priv const TICK: u32 = 0xffff_fffe
 priv const STOP: u32 = 0xffff_fffd
 priv const SECURE: u32 = 0xffff_fffc
 priv const BELL: u32 = 0xffff_fffb
+/// In the note that goes with a moved connection, over its peer's CPU and its quiet time.
+priv const NOTE_READY: u32 = 1 << 24
+priv const NOTE_PART: u32 = 1 << 25
 /// Reads of a connection between two looks at its peer's CPU. The first is at [[FIRST_LOOK]].
 priv const LOOK_MASK: u16 = 1023
 /// Short connections are grouped too: a look costs far less than the wake-ups it saves.
@@ -20,9 +23,26 @@ priv const FIRST_LOOK: u16 = 1
 /// for each other.
 priv const MAX_BATCH: u64 = 16
 
-/// One row for each connection, used again when it ends. An idle one owns no buffer.
+/// One row for each connection, used again when it ends. Most of a million connections are quiet,
+/// and this is all they cost here: what only some of them need is in [[Part]].
+@derive(Copy)
 priv struct Conn {
     fd: i32 = -1i32,
+    /// Changes when the row goes to another connection.
+    turn: u32 = 0,
+    /// Its place in `parts`. 0 is a part that stays empty, for all those without their own.
+    part: u32 = 0,
+    peer: u16 = 0,
+    reads: u16 = 0,
+    idle: u8 = 0,
+    open: bool = false,
+    /// An answer waits for its time. `ready` when there is something to read after it.
+    waiting: bool = false,
+    ready: bool = false,
+}
+
+/// What a connection needs while a request or an answer is not whole, and as long as it has TLS.
+priv struct Part {
     rx: Vec<u8>,
     tx: Vec<u8>,
     /// Bytes in `rx`.
@@ -34,17 +54,8 @@ priv struct Conn {
     /// A chunked body's walk, kept between reads.
     mark: u32 = 0,
     size: u32 = 0,
-    peer: u16 = 0,
-    reads: u16 = 0,
-    open: bool = false,
     shut: bool = false,
     told: bool = false,
-    idle: u8 = 0,
-    /// An answer waits for its time. `ready` when there is something to read after it.
-    waiting: bool = false,
-    ready: bool = false,
-    /// Changes when the row goes to another connection.
-    turn: u32 = 0,
     /// OpenSSL's side of a TLS connection, or 0. `broken` when it must not be used any more.
     ssl: u64 = 0,
     shaking: bool = false,
@@ -56,7 +67,7 @@ priv struct Conn {
     file: bool = false,
 }
 
-priv fn Conn.new() -> Conn { Conn { rx: [], tx: [] } }
+priv fn Part.new() -> Part { Part { rx: [], tx: [] } }
 
 @derive(Copy)
 priv struct Held { i: u32, from: u32, to: u32, shut: bool }
@@ -73,9 +84,13 @@ priv struct Worker {
     idle_ticks: u8,
     c: Ctx,
     conns: Vec<Conn>,
-    /// Rows without a connection, and how many have one.
-    free: Vec<u32>,
+    /// The first row without a connection, plus 1, or 0. Its `fd` is minus the next one, minus 1.
+    free: u32,
+    /// How many rows have a connection.
     count: u64,
+    parts: Vec<Part>,
+    /// Places in `parts` that nobody has.
+    spare: Vec<u32>,
     held: [Held; 16],
     nheld: u64,
     ring: Ring,
@@ -94,26 +109,61 @@ priv struct Worker {
     heir: u64,
     give: u64,
     give_at: u64,
-    /// Descriptors that still have to go to the heir, and connections whose descriptors come later.
+    /// Descriptors that still have to go to the heir with their notes, and parts whose descriptors
+    /// come later.
     sent_off: Vec<i32>,
+    notes: Vec<u32>,
     files: Vec<Sending>,
     parcels: Vec<Parcel>,
 }
 
 priv fn Worker.row(mut w: Worker) -> u64 {
     w.count += 1
-    if (try w.free.pop()) is .Ok(i) { return i.to_u64() }
-    w.conns.push(Conn.new())
+    if w.free != 0u32 {
+        let i = (w.free - 1u32).to_u64()
+        w.free = (0i32 - 1i32 - w.conns[i].fd).to_u32()
+        return i
+    }
+    w.conns.push(Conn {})
     w.conns.len() - 1
 }
 
-/// Takes the connection out of its row.
-priv fn Worker.leave_row(mut w: Worker, i: u64) -> Conn {
-    let next = Conn.new()
-    next.turn = w.conns[i].turn.wrapping_add(1u32)
+/// Empties the row. Its part goes first.
+priv fn Worker.leave_row(mut w: Worker, i: u64) {
+    w.conns[i] = Conn { fd: 0i32 - 1i32 - w.free.to_i32(), turn: w.conns[i].turn.wrapping_add(1u32) }
+    w.free = i.to_u32() + 1u32
     w.count -= 1
-    w.free.push(i.to_u32())
-    std.mem.replace(mut w.conns[i], move next)
+}
+
+/// Where the connection's part is. To be read only, until [[own_part]] gave it one.
+@inline(always)
+priv fn part_of(w: Worker, i: u64) -> u64 { w.conns[i].part.to_u64() }
+
+priv fn own_part(mut w: Worker, i: u64) -> u64 {
+    if w.conns[i].part == 0u32 { w.conns[i].part = w.add_part(Part.new()) }
+    part_of(w, i)
+}
+
+@inline(never)
+priv fn Worker.add_part(mut w: Worker, move x: Part) -> u32 {
+    if (try w.spare.pop()) is .Ok(p) { w.parts[p.to_u64()] = move x; return p }
+    w.parts.push(move x)
+    (w.parts.len() - 1).to_u32()
+}
+
+/// Takes the part from the connection, if it has one.
+priv fn Worker.take_part(mut w: Worker, i: u64) -> Part {
+    let p = w.conns[i].part
+    if p == 0u32 { return Part.new() }
+    w.conns[i].part = 0
+    w.spare.push(p)
+    std.mem.replace(mut w.parts[p.to_u64()], Part.new())
+}
+
+/// Takes it once nothing in it is needed any more.
+priv fn Worker.tidy(mut w: Worker, i: u64) {
+    let p = part_of(w, i)
+    if w.parts[p].ssl == 0 && !w.parts[p].file && w.parts[p].have == 0 && w.parts[p].tx.is_empty() { let _ = w.take_part(i) }
 }
 
 priv fn Worker.set_date(mut w: Worker) needs { Kernel } {
@@ -124,10 +174,11 @@ priv fn Worker.set_date(mut w: Worker) needs { Kernel } {
 
 priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { Kernel } {
     if !w.conns[i].open { return }
-    if w.conns[i].ssl != 0 { w.end_session(i) }
-    if w.conns[i].file { end_file(mut w, i) }
-    let c = w.leave_row(i)
-    let _ = Kernel.close(c.fd)
+    if w.parts[part_of(w, i)].ssl != 0 { w.end_session(i) }
+    if w.parts[part_of(w, i)].file { end_file(mut w, i) }
+    let _ = w.take_part(i)
+    let _ = Kernel.close(w.conns[i].fd)
+    w.leave_row(i)
 }
 
 /// Takes the connections that wait. The listener is level-triggered: after one that came alone
@@ -140,9 +191,10 @@ priv fn Worker.accept(mut w: Worker, from: i32) needs { Kernel } {
         w.conns[i].open = true
         w.conns[i].fd = fd
         if from == w.sfd {
-            w.conns[i].ssl = open_session(w.tls, fd)
-            w.conns[i].shaking = true
-            if w.conns[i].ssl == 0 { w.drop_conn(i); continue }
+            let p = own_part(mut w, i)
+            w.parts[p].ssl = open_session(w.tls, fd)
+            w.parts[p].shaking = true
+            if w.parts[p].ssl == 0 { w.drop_conn(i); continue }
         }
         try { watch(w.ep, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, i.to_u32())? } catch {
             std.os.Errno { .. } => w.drop_conn(i),
@@ -203,28 +255,32 @@ priv fn Worker.choose_heir(mut w: Worker, b: Board, load: u64) -> bool {
 @inline(never)
 priv fn Worker.hand_over(mut w: Worker, b: Board, inbox: Vec<std.sync.Channel<Parcel>>) needs { Kernel } {
     if w.sent_off.is_empty() {
-        let some: Vec<Conn> = []
-        while w.give != 0 && w.give_at != 0 && some.len() < CHUNK {
+        let parts: Vec<Part> = []
+        while w.give != 0 && w.give_at != 0 && w.sent_off.len() < CHUNK {
             w.give_at -= 1
             let i = w.give_at
-            if !w.conns[i].open || w.conns[i].waiting || w.conns[i].shaking || w.conns[i].file { continue }
-            unwatch(w.ep, w.conns[i].fd)
-            w.sent_off.push(w.conns[i].fd)
-            some.push(w.leave_row(i))
+            let c = w.conns[i]
+            if !c.open || c.waiting || w.parts[c.part.to_u64()].shaking || w.parts[c.part.to_u64()].file { continue }
+            unwatch(w.ep, c.fd)
+            w.sent_off.push(c.fd)
+            w.notes.push(c.peer.to_u32() | (c.idle.to_u32() << 16) | (if c.ready { NOTE_READY } else { 0 }) | (if c.part != 0u32 { NOTE_PART } else { 0 }))
+            if c.part != 0u32 { parts.push(w.take_part(i)) }
+            w.leave_row(i)
             w.give -= 1
         }
         if w.give_at == 0 { w.give = 0 }
-        if !some.is_empty() { let _ = inbox[w.heir].send(Parcel { from: w.me, conns: move some }) }
+        if !parts.is_empty() { let _ = inbox[w.heir].send(Parcel { from: w.me, parts: move parts }) }
     }
     if !w.sent_off.is_empty() {
-        // Without room the descriptors go in a later turn. The rest has gone already.
-        if !send_fds(b.mail[w.heir * 2 + 1], w.me, w.sent_off) { return }
+        // Without room the descriptors go in a later turn. The parts have gone already.
+        if !send_fds(b.mail[w.heir * 2 + 1], w.me, w.sent_off, w.notes) { return }
         for fd in w.sent_off { let _ = Kernel.close(fd) }
-        w.sent_off = []
+        w.sent_off.clear()
+        w.notes.clear()
     }
     if w.give == 0 { w.measure() }
     // The waits of closed connections still name their rows.
-    if w.count == 0 && w.waits.n == 0 { w.conns = []; w.free = [] }
+    if w.count == 0 && w.waits.n == 0 { w.conns = []; w.free = 0; w.parts = [Part.new()]; w.spare = [] }
 }
 
 /// Takes the connections that another worker sent, one message in each turn. What they got on the
@@ -232,26 +288,36 @@ priv fn Worker.hand_over(mut w: Worker, b: Board, inbox: Vec<std.sync.Channel<Pa
 @inline(never)
 priv fn Worker.take_over(mut w: Worker, b: Board, inbox: Vec<std.sync.Channel<Parcel>>) needs { Kernel } {
     let fds: Vec<i32> = []
-    let .Some(from) = take_fds(b.mail[w.me * 2], mut fds) else { return }
-    // Their rows were sent before the message, maybe among those of other workers.
-    let at = 0u64
-    loop {
-        while at < w.parcels.len() && w.parcels[at].from != from { at += 1 }
-        if at < w.parcels.len() { break }
-        let .Ok(p) = inbox[w.me].try_recv() else { return }
-        w.parcels.push(move p)
+    let notes: Vec<u32> = []
+    let .Some(from) = take_fds(b.mail[w.me * 2], mut fds, mut notes) else { return }
+    let some = 0u32
+    for x in notes { some |= x }
+    let parts: Vec<Part> = []
+    if some & NOTE_PART != 0 {
+        // They were sent before the message, maybe among those of other workers.
+        let at = 0u64
+        loop {
+            while at < w.parcels.len() && w.parcels[at].from != from { at += 1 }
+            if at < w.parcels.len() { break }
+            let .Ok(p) = inbox[w.me].try_recv() else { return }
+            w.parcels.push(move p)
+        }
+        let p = w.parcels.remove(at) catch { _ => return }
+        parts = move p.parts
     }
-    let p = w.parcels.remove(at) catch { _ => return }
-    let k = 0u64
-    for c in move p.conns {
+    // From the last one, which has the last part.
+    let k = fds.len()
+    while k > 0 {
+        k -= 1
         let i = w.row()
-        let turn = w.conns[i].turn
-        w.conns[i] = move c
-        w.conns[i].turn = turn
-        w.conns[i].fd = fds[k]
-        k += 1
-        if w.conns[i].ssl != 0 { renumber_session(w.conns[i].ssl, w.conns[i].fd) }
-        try { watch(w.ep, w.conns[i].fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, i.to_u32())? } catch {
+        let x = notes[k]
+        w.conns[i] = Conn { fd: fds[k], turn: w.conns[i].turn, peer: (x & 0xffff).to_u16(), reads: FIRST_LOOK + 1, idle: ((x >> 16) & 0xff).to_u8(), open: true, ready: x & NOTE_READY != 0 }
+        if x & NOTE_PART != 0 {
+            let p = parts.pop() catch { _ => Part.new() }
+            if p.ssl != 0 { renumber_session(p.ssl, fds[k]) }
+            w.conns[i].part = w.add_part(move p)
+        }
+        try { watch(w.ep, fds[k], EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, i.to_u32())? } catch {
             std.os.Errno { .. } => w.drop_conn(i),
         }
     }
@@ -271,13 +337,14 @@ priv fn Worker.send(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs
 
 @inline(never)
 priv fn Worker.send_rest(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs { Kernel } {
-    if from < to || w.conns[i].file {
+    if from < to || w.parts[part_of(w, i)].file {
         let rest: Vec<u8> = Vec.with_capacity_u8(to - from)
         rest.push_bytes(w.c.out.view_of()[from..to])
-        w.conns[i].tx = move rest
-        w.conns[i].sent = 0
+        let p = own_part(mut w, i)
+        w.parts[p].tx = move rest
+        w.parts[p].sent = 0
         // With a file `shut` only says that there is more to do: the connection knows the rest.
-        if !w.conns[i].file { w.conns[i].shut = shut }
+        if !w.parts[p].file { w.parts[p].shut = shut }
         // The edge may have come between the send and here.
         w.drain(i)
         return
@@ -291,15 +358,17 @@ priv fn Worker.drain(mut w: Worker, i: u64) needs { Kernel } {
     w.conns[i].idle = 0
     let parts = 0u64
     while w.push_out(i) {
-        if !w.conns[i].file {
-            w.conns[i].tx = []
-            w.conns[i].sent = 0
+        if !w.parts[part_of(w, i)].file {
+            w.parts[part_of(w, i)].tx = []
+            w.parts[part_of(w, i)].sent = 0
             // The requests that came behind the file get a turn of their own.
-            if w.conns[i].shut { w.drop_conn(i) } else if parts != 0 { watch_again(w.ep, w.conns[i].fd, i.to_u32()) }
+            if w.parts[part_of(w, i)].shut { w.drop_conn(i); return }
+            if parts != 0 { watch_again(w.ep, w.conns[i].fd, i.to_u32()) }
+            w.tidy(i)
             return
         }
         // The length is told already, so all that is left is to close.
-        if !next_part(mut w, i) { w.conns[i].broken = true; w.drop_conn(i); return }
+        if !next_part(mut w, i) { w.parts[part_of(w, i)].broken = true; w.drop_conn(i); return }
         parts += 1
         if parts == PARTS { watch_again(w.ep, w.conns[i].fd, i.to_u32()); return }
     }
@@ -307,18 +376,18 @@ priv fn Worker.drain(mut w: Worker, i: u64) needs { Kernel } {
 
 /// Sends `tx`. False when the socket is full, or the connection gone.
 priv fn Worker.push_out(mut w: Worker, i: u64) -> bool needs { Kernel } {
-    while w.conns[i].sent.to_u64() < w.conns[i].tx.len() {
-        let from = w.conns[i].sent.to_u64()
-        if w.conns[i].ssl != 0 && !w.conns[i].kernel {
-            let r = write_session(w.conns[i].ssl, w.conns[i].tx, from, w.conns[i].tx.len())
-            if !r.1 { w.conns[i].broken = true; w.drop_conn(i); return false }
-            w.conns[i].sent = r.0.to_u32()
-            return r.0 == w.conns[i].tx.len()
+    while w.parts[part_of(w, i)].sent.to_u64() < w.parts[part_of(w, i)].tx.len() {
+        let from = w.parts[part_of(w, i)].sent.to_u64()
+        if w.parts[part_of(w, i)].ssl != 0 && !w.parts[part_of(w, i)].kernel {
+            let r = write_session(w.parts[part_of(w, i)].ssl, w.parts[part_of(w, i)].tx, from, w.parts[part_of(w, i)].tx.len())
+            if !r.1 { w.parts[part_of(w, i)].broken = true; w.drop_conn(i); return false }
+            w.parts[part_of(w, i)].sent = r.0.to_u32()
+            return r.0 == w.parts[part_of(w, i)].tx.len()
         }
-        let n = try { Kernel.send(w.conns[i].fd, w.conns[i].tx.view_of()[from..w.conns[i].tx.len()], MSG_NOSIGNAL)?.to_u64() } catch {
+        let n = try { Kernel.send(w.conns[i].fd, w.parts[part_of(w, i)].tx.view_of()[from..w.parts[part_of(w, i)].tx.len()], MSG_NOSIGNAL)?.to_u64() } catch {
             std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { return false } else { w.drop_conn(i); return false },
         }
-        w.conns[i].sent = (from + n).to_u32()
+        w.parts[part_of(w, i)].sent = (from + n).to_u32()
     }
     true
 }
@@ -329,7 +398,7 @@ priv fn Worker.flush(mut w: Worker) needs { Kernel } {
         w.secure = false
         for k in 0..w.nheld {
             let x = w.held[k]
-            if w.conns[x.i.to_u64()].ssl != 0 && !w.conns[x.i.to_u64()].kernel { w.send_tls(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) } else { w.send(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) }
+            if w.parts[part_of(w, x.i.to_u64())].ssl != 0 && !w.parts[part_of(w, x.i.to_u64())].kernel { w.send_tls(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) } else { w.send(x.i.to_u64(), x.from.to_u64(), x.to.to_u64(), x.shut) }
         }
     } else if w.ring.on && w.nheld >= w.ring_from { w.flush_ring() }
     else {
@@ -350,7 +419,7 @@ priv fn Worker.flush_ring(mut w: Worker) needs { Kernel } {
     let base = Kernel.address(mut w.c.out, 1, 0)
     for k in 0..n {
         let x = w.held[k]
-        ring_push(mut w.ring, w.conns[x.i.to_u64()].fd, base + x.from.to_u64(), (x.to - x.from).to_u64(), k, w.conns[x.i.to_u64()].kernel)
+        ring_push(mut w.ring, w.conns[x.i.to_u64()].fd, base + x.from.to_u64(), (x.to - x.from).to_u64(), k, w.parts[part_of(w, x.i.to_u64())].kernel)
     }
     took = ring_submit(mut w.ring, n, w.c.out)
     loop {
@@ -387,23 +456,23 @@ priv fn Worker.parse(mut w: Worker, i: u64, at: u64, end: u64) -> Parsed {
     if n > w.max_body { return Parsed.Bad(413) }
     w.c.h.body_end = w.c.h.body + n
     w.c.h.next = w.c.h.body_end
-    if w.c.h.next > end { w.conns[i].need = (w.c.h.next - at).to_u32(); return Parsed.More }
+    if w.c.h.next > end { let p = own_part(mut w, i); w.parts[p].need = (w.c.h.next - at).to_u32(); return Parsed.More }
     Parsed.Done
 }
 
 @inline(never)
 priv fn Worker.parse_chunked(mut w: Worker, i: u64, end: u64) -> Parsed {
     let body = w.c.h.body
-    let mark = body + w.conns[i].mark.to_u64()
-    let size = w.conns[i].size.to_u64()
+    let mark = body + w.parts[part_of(w, i)].mark.to_u64()
+    let size = w.parts[part_of(w, i)].size.to_u64()
     let p = walk_chunks(w.c.inp, end, w.max_body, mut mark, mut size, mut w.c.h)
     if p == Parsed.Done {
         join_chunks(mut w.c.inp, mut w.c.h)
-        w.conns[i].mark = 0
-        w.conns[i].size = 0
+        if w.conns[i].part != 0u32 { w.parts[part_of(w, i)].mark = 0; w.parts[part_of(w, i)].size = 0 }
     } else {
-        w.conns[i].mark = (mark - body).to_u32()
-        w.conns[i].size = size.to_u32()
+        let q = own_part(mut w, i)
+        w.parts[q].mark = (mark - body).to_u32()
+        w.parts[q].size = size.to_u32()
     }
     p
 }
@@ -430,7 +499,7 @@ priv fn Worker.answer<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, end: u64) -
                 }
             },
             .More => {
-                if w.c.h.expect && !w.conns[i].told { let start = w.go_on(i); if from == 0 { from = start } }
+                if w.c.h.expect && !w.parts[part_of(w, i)].told { let start = w.go_on(i); if from == 0 { from = start } }
                 break
             },
             .Bad(code) => {
@@ -449,7 +518,7 @@ priv fn Worker.answer<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, end: u64) -
         if w.c.fd >= 0i32 && begin_file(mut w, i) { shut = true }
     }
     if from != 0 {
-        if w.conns[i].ssl != 0 && !w.conns[i].kernel { w.secure = true }
+        if w.conns[i].part != 0u32 && w.parts[part_of(w, i)].ssl != 0 && !w.parts[part_of(w, i)].kernel { w.secure = true }
         w.held[w.nheld] = Held { i: i.to_u32(), from: from.to_u32(), to: w.c.at.to_u32(), shut }
         w.nheld += 1
     }
@@ -470,7 +539,7 @@ priv fn Worker.hold(mut w: Worker, i: u64, close: bool, head: bool) needs { Kern
 priv fn Worker.resume<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) needs { Kernel } {
     w.conns[i].ready = false
     w.conns[i].idle = 0
-    if w.conns[i].have != 0 { let _ = w.answer_own(a, mut s, i); w.flush() }
+    if w.parts[part_of(w, i)].have != 0 { let _ = w.answer_own(a, mut s, i); w.flush() }
     w.serve_more(a, mut s, i)
 }
 
@@ -497,20 +566,20 @@ priv fn Worker.wake<S>(mut w: Worker, a: App<S>, mut s: S) needs { Kernel } {
         }
         let from = finish_response(mut w.c, 0)
         let filing = w.c.fd >= 0i32 && begin_file(mut w, i)
-        if w.conns[i].ssl != 0 && !w.conns[i].kernel { w.secure = true }
-        if !w.conns[i].tx.is_empty() {
+        if w.parts[part_of(w, i)].ssl != 0 && !w.parts[part_of(w, i)].kernel { w.secure = true }
+        if !w.parts[part_of(w, i)].tx.is_empty() {
             // The answers before it are still on their way: it goes after them, and the rest later.
-            w.conns[i].tx.push_bytes(w.c.out.view_of()[from..w.c.at])
-            w.conns[i].shut = w.c.shut
+            w.parts[part_of(w, i)].tx.push_bytes(w.c.out.view_of()[from..w.c.at])
+            w.parts[part_of(w, i)].shut = w.c.shut
             w.conns[i].ready = true
             continue
         }
         w.held[w.nheld] = Held { i: x.i, from: from.to_u32(), to: w.c.at.to_u32(), shut: w.c.shut || filing }
         w.nheld += 1
-        let more = w.conns[i].ready || w.conns[i].have != 0
+        let more = w.conns[i].ready || w.parts[part_of(w, i)].have != 0
         if more || w.nheld == MAX_BATCH { w.flush() }
         if more && w.conns[i].open {
-            if w.conns[i].tx.is_empty() { w.resume(a, mut s, i) } else { w.conns[i].ready = true }
+            if w.parts[part_of(w, i)].tx.is_empty() { w.resume(a, mut s, i) } else { w.conns[i].ready = true }
         }
     }
     w.flush()
@@ -520,7 +589,8 @@ priv fn Worker.wake<S>(mut w: Worker, a: App<S>, mut s: S) needs { Kernel } {
 /// the text begins, which is not 0.
 @inline(never)
 priv fn Worker.go_on(mut w: Worker, i: u64) -> u64 {
-    w.conns[i].told = true
+    let p = own_part(mut w, i)
+    w.parts[p].told = true
     if w.c.at == 0 { w.c.at = 16 }
     let start = w.c.at
     w.c.write("HTTP/1.1 100 Continue\r\n\r\n")
@@ -531,13 +601,14 @@ priv fn Worker.go_on(mut w: Worker, i: u64) -> u64 {
 @inline(always)
 priv fn Worker.serve<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32) needs { Kernel } {
     if !w.conns[i].open { return }
-    if !w.conns[i].tx.is_empty() {
+    let own = w.conns[i].part != 0u32
+    if own && !w.parts[part_of(w, i)].tx.is_empty() {
         if events & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0 { w.drain(i) }
         // Nothing is read from a peer that does not take its answers. The read edge is spent, so
         // the socket is read once the last byte is gone.
-        if !w.conns[i].open || !w.conns[i].tx.is_empty() { return }
+        if !w.conns[i].open || !w.parts[part_of(w, i)].tx.is_empty() { return }
         // No event tells again about requests that OpenSSL or `rx` hold already.
-        if !w.conns[i].waiting && (w.conns[i].ssl != 0 || w.conns[i].ready) { w.resume(a, mut s, i); return }
+        if !w.conns[i].waiting && (w.parts[part_of(w, i)].ssl != 0 || w.conns[i].ready) { w.resume(a, mut s, i); return }
     }
     if w.conns[i].waiting {
         if events & (EPOLLHUP | EPOLLERR) != 0 { w.drop_conn(i) } else { w.conns[i].ready = true }
@@ -545,10 +616,12 @@ priv fn Worker.serve<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32)
     }
     // The file before them is sent: now the requests behind it.
     if w.conns[i].ready { w.resume(a, mut s, i); return }
-    if events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) == 0 && !w.conns[i].shaking { return }
+    if events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) == 0 && !(own && w.parts[part_of(w, i)].shaking) { return }
     w.conns[i].idle = 0
-    if w.conns[i].ssl != 0 { w.serve_tls(a, mut s, i, events); return }
-    if w.conns[i].have != 0 { w.serve_own(a, mut s, i, events); return }
+    if own {
+        if w.parts[part_of(w, i)].ssl != 0 { w.serve_tls(a, mut s, i, events); return }
+        if w.parts[part_of(w, i)].have != 0 { w.serve_own(a, mut s, i, events); return }
+    }
     let n = try { Kernel.recv(w.conns[i].fd, mut w.c.inp.slice_mut(0, RECV), 0)?.to_u64() } catch {
         std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { w.drop_conn(i) }; return },
     }
@@ -570,21 +643,22 @@ priv fn Worker.look(mut w: Worker, i: u64) needs { Kernel } {
 @inline(never)
 priv fn Worker.keep_rest(mut w: Worker, i: u64, from: u64, to: u64) {
     let n = to - from
-    let room = most(most(n * 2, 1024), w.conns[i].need.to_u64()) + PAD
+    let room = most(most(n * 2, 1024), w.parts[part_of(w, i)].need.to_u64()) + PAD
     let own: Vec<u8> = Vec.zeroed_u8(room)
     let _ = std.slice.copy_bytes(mut own.slice_mut(0, n), w.c.inp.view_of()[from..to])
-    w.conns[i].rx = move own
-    w.conns[i].have = n.to_u32()
+    let p = own_part(mut w, i)
+    w.parts[p].rx = move own
+    w.parts[p].have = n.to_u32()
 }
 
 /// Reads on until the socket is empty or the peer is gone. The held output goes first.
 @inline(never)
 priv fn Worker.serve_more<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) needs { Kernel } {
     w.flush()
-    if w.conns[i].ssl != 0 { w.serve_tls(a, mut s, i, EPOLLRDHUP); return }
-    while w.conns[i].open && w.conns[i].tx.is_empty() && !w.conns[i].ready {
+    if w.parts[part_of(w, i)].ssl != 0 { w.serve_tls(a, mut s, i, EPOLLRDHUP); return }
+    while w.conns[i].open && w.parts[part_of(w, i)].tx.is_empty() && !w.conns[i].ready {
         if w.conns[i].waiting { w.conns[i].ready = true; return }
-        if w.conns[i].have != 0 {
+        if w.parts[part_of(w, i)].have != 0 {
             if !w.read_own(a, mut s, i) { return }
         } else {
             let n = try { Kernel.recv(w.conns[i].fd, mut w.c.inp.slice_mut(0, RECV), 0)?.to_u64() } catch {
@@ -607,66 +681,66 @@ priv fn Worker.serve_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: 
 
 /// Makes room in the connection's own buffer for what it needs, and returns the end of it.
 priv fn Worker.room_own(mut w: Worker, i: u64) -> u64 {
-    let have = w.conns[i].have.to_u64()
-    let need = w.conns[i].need.to_u64()
-    let room = w.conns[i].rx.len() - PAD
-    if room - have < 1024 || room < need { w.conns[i].rx.resize_u8(most(most(room * 2, need), have + 4096) + PAD, 0u8) }
-    w.conns[i].rx.len() - PAD
+    let have = w.parts[part_of(w, i)].have.to_u64()
+    let need = w.parts[part_of(w, i)].need.to_u64()
+    let room = w.parts[part_of(w, i)].rx.len() - PAD
+    if room - have < 1024 || room < need { w.parts[part_of(w, i)].rx.resize_u8(most(most(room * 2, need), have + 4096) + PAD, 0u8) }
+    w.parts[part_of(w, i)].rx.len() - PAD
 }
 
 /// Reads into the connection's own buffer and answers from it. False when there was nothing to read.
 priv fn Worker.read_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) -> bool needs { Kernel } {
-    let have = w.conns[i].have.to_u64()
-    let need = w.conns[i].need.to_u64()
+    let have = w.parts[part_of(w, i)].have.to_u64()
+    let need = w.parts[part_of(w, i)].need.to_u64()
     let end = w.room_own(i)
-    let n = try { Kernel.recv(w.conns[i].fd, mut w.conns[i].rx.slice_mut(have, end), 0)?.to_u64() } catch {
+    let n = try { Kernel.recv(w.conns[i].fd, mut w.parts[part_of(w, i)].rx.slice_mut(have, end), 0)?.to_u64() } catch {
         std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { w.drop_conn(i) }; return false },
     }
     if n == 0 { w.drop_conn(i); return false }
     let now = have + n
-    w.conns[i].have = now.to_u32()
+    w.parts[part_of(w, i)].have = now.to_u32()
     if now < need { return true }
     w.answer_own(a, mut s, i)
 }
 
 /// Answers what is whole in the connection's own buffer.
 priv fn Worker.answer_own<S>(mut w: Worker, a: App<S>, mut s: S, i: u64) -> bool needs { Kernel } {
-    let now = w.conns[i].have.to_u64()
-    let own = std.mem.replace(mut w.conns[i].rx, [])
+    let now = w.parts[part_of(w, i)].have.to_u64()
+    let own = std.mem.replace(mut w.parts[part_of(w, i)].rx, [])
     let shared = std.mem.replace(mut w.c.inp, move own)
     let used = w.answer(a, mut s, i, now)
     let mine = std.mem.replace(mut w.c.inp, move shared)
-    if used == 0 { w.conns[i].rx = move mine; return true }
-    w.conns[i].have = 0
-    w.conns[i].need = 0
-    w.conns[i].told = false
+    if used == 0 { w.parts[part_of(w, i)].rx = move mine; return true }
+    w.parts[part_of(w, i)].have = 0
+    w.parts[part_of(w, i)].need = 0
+    w.parts[part_of(w, i)].told = false
     if used < now {
         let left = now - used
         std.slice.copy_within(mut mine, 0, used, left)
-        w.conns[i].rx = move mine
-        w.conns[i].have = left.to_u32()
-    }
+        w.parts[part_of(w, i)].rx = move mine
+        w.parts[part_of(w, i)].have = left.to_u32()
+    } else { w.tidy(i) }
     true
 }
 
 /// A step of the handshake. True once it is done.
 @inline(never)
 priv fn Worker.shake(mut w: Worker, i: u64) -> bool needs { Kernel } {
-    let r = Kernel.ssl_do_handshake(w.conns[i].ssl)
+    let r = Kernel.ssl_do_handshake(w.parts[part_of(w, i)].ssl)
     if r == 1i32 {
-        w.conns[i].shaking = false
-        w.conns[i].kernel = kernel_sends(w.conns[i].ssl)
-        w.conns[i].by_record = kernel_reads(w.conns[i].ssl)
+        w.parts[part_of(w, i)].shaking = false
+        w.parts[part_of(w, i)].kernel = kernel_sends(w.parts[part_of(w, i)].ssl)
+        w.parts[part_of(w, i)].by_record = kernel_reads(w.parts[part_of(w, i)].ssl)
         return true
     }
-    let e = Kernel.ssl_get_error(w.conns[i].ssl, r)
+    let e = Kernel.ssl_get_error(w.parts[part_of(w, i)].ssl, r)
     if e == SSL_WANT_READ || e == SSL_WANT_WRITE {
         // The kernel has the keys to send by now. OpenSSL opens records at a lower cost, so the
         // others stay with it.
-        if kernel_sends(w.conns[i].ssl) { let _ = Kernel.ssl_clear_options(w.conns[i].ssl, 1u64 << 3) }
+        if kernel_sends(w.parts[part_of(w, i)].ssl) { let _ = Kernel.ssl_clear_options(w.parts[part_of(w, i)].ssl, 1u64 << 3) }
         return false
     }
-    w.conns[i].broken = true
+    w.parts[part_of(w, i)].broken = true
     w.drop_conn(i)
     false
 }
@@ -674,8 +748,8 @@ priv fn Worker.shake(mut w: Worker, i: u64) -> bool needs { Kernel } {
 /// Ends the session before the socket closes, and says so to a peer that may still listen.
 @inline(never)
 priv fn Worker.end_session(mut w: Worker, i: u64) needs { Kernel } {
-    let ssl = w.conns[i].ssl
-    if !w.conns[i].broken && !w.conns[i].shaking && w.conns[i].tx.is_empty() { let _ = Kernel.ssl_shutdown(ssl) }
+    let ssl = w.parts[part_of(w, i)].ssl
+    if !w.parts[part_of(w, i)].broken && !w.parts[part_of(w, i)].shaking && w.parts[part_of(w, i)].tx.is_empty() { let _ = Kernel.ssl_shutdown(ssl) }
     Kernel.ssl_free(ssl)
     Kernel.err_clear_error()
 }
@@ -683,8 +757,8 @@ priv fn Worker.end_session(mut w: Worker, i: u64) needs { Kernel } {
 /// Sends `out[from..to]` as records. What the socket does not take stays with the connection.
 @inline(never)
 priv fn Worker.send_tls(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) needs { Kernel } {
-    let r = write_session(w.conns[i].ssl, w.c.out, from, to)
-    if !r.1 { w.conns[i].broken = true; w.drop_conn(i); return }
+    let r = write_session(w.parts[part_of(w, i)].ssl, w.c.out, from, to)
+    if !r.1 { w.parts[part_of(w, i)].broken = true; w.drop_conn(i); return }
     if r.0 == to && !shut { return }
     w.send_rest(i, r.0, to, shut)
 }
@@ -692,38 +766,38 @@ priv fn Worker.send_tls(mut w: Worker, i: u64, from: u64, to: u64, shut: bool) n
 /// Reads a TLS connection until nothing is left, and answers what is whole. As in plain
 /// connections, what the last read brought is held, not sent.
 priv fn Worker.serve_tls<S>(mut w: Worker, a: App<S>, mut s: S, i: u64, events: u32) needs { Kernel } {
-    if w.conns[i].shaking && !w.shake(i) { return }
+    if w.parts[part_of(w, i)].shaking && !w.shake(i) { return }
     w.look(i)
     let last = events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0
     loop {
-        if !w.conns[i].open || !w.conns[i].tx.is_empty() || w.conns[i].ready { return }
+        if !w.conns[i].open || !w.parts[part_of(w, i)].tx.is_empty() || w.conns[i].ready { return }
         if w.conns[i].waiting { w.conns[i].ready = true; return }
         let r = (0u64, DRY)
-        if w.conns[i].have == 0 {
-            r = read_session(w.conns[i].ssl, mut w.c.inp, 0, RECV, w.conns[i].by_record)
+        if w.parts[part_of(w, i)].have == 0 {
+            r = read_session(w.parts[part_of(w, i)].ssl, mut w.c.inp, 0, RECV, w.parts[part_of(w, i)].by_record)
             if r.0 != 0 {
                 let used = w.answer(a, mut s, i, r.0)
                 if used < r.0 { w.keep_rest(i, used, r.0) }
             }
         } else {
             w.flush()
-            if !w.conns[i].open || !w.conns[i].tx.is_empty() { return }
+            if !w.conns[i].open || !w.parts[part_of(w, i)].tx.is_empty() { return }
             let end = w.room_own(i)
-            let have = w.conns[i].have.to_u64()
-            r = read_session(w.conns[i].ssl, mut w.conns[i].rx, have, end, w.conns[i].by_record)
-            w.conns[i].have = (have + r.0).to_u32()
-            if r.0 != 0 && w.conns[i].have >= w.conns[i].need { let _ = w.answer_own(a, mut s, i) }
+            let have = w.parts[part_of(w, i)].have.to_u64()
+            r = read_session(w.parts[part_of(w, i)].ssl, mut w.parts[part_of(w, i)].rx, have, end, w.parts[part_of(w, i)].by_record)
+            w.parts[part_of(w, i)].have = (have + r.0).to_u32()
+            if r.0 != 0 && w.parts[part_of(w, i)].have >= w.parts[part_of(w, i)].need { let _ = w.answer_own(a, mut s, i) }
         }
-        if w.conns[i].open && w.conns[i].kernel && Kernel.ssl_get_key_update_type(w.conns[i].ssl) >= 0i32 {
+        if w.conns[i].open && w.parts[part_of(w, i)].kernel && Kernel.ssl_get_key_update_type(w.parts[part_of(w, i)].ssl) >= 0i32 {
             w.flush()
-            if w.conns[i].open && !renew_keys(w.conns[i].ssl, w.c.out) { w.drop_conn(i); return }
+            if w.conns[i].open && !renew_keys(w.parts[part_of(w, i)].ssl, w.c.out) { w.drop_conn(i); return }
         }
         if r.1 >= ENDED {
             w.flush()
             if !w.conns[i].open { return }
-            if r.1 == BROKEN { w.conns[i].broken = true; w.drop_conn(i); return }
+            if r.1 == BROKEN { w.parts[part_of(w, i)].broken = true; w.drop_conn(i); return }
             // It may still read: an answer that waits, or that is not all sent, goes first.
-            if w.conns[i].waiting || w.conns[i].ready { w.conns[i].ready = true } else if !w.conns[i].tx.is_empty() { w.conns[i].shut = true } else { w.drop_conn(i) }
+            if w.conns[i].waiting || w.conns[i].ready { w.conns[i].ready = true } else if !w.parts[part_of(w, i)].tx.is_empty() { w.parts[part_of(w, i)].shut = true } else { w.drop_conn(i) }
             return
         }
         if r.1 == DRY && (!last || r.0 == 0) { return }
@@ -789,9 +863,9 @@ priv fn serve_loop<S>(settings: Settings, tls: u64, b: Board, inbox: Vec<std.syn
     let w = Worker {
         ep, lfd, sfd, tls, secure: false, max_body: settings.max_body, idle_ticks: least(most(settings.idle_seconds / 5, 1), 250).to_u8(),
         c: Ctx { inp: Vec.zeroed_u8(RECV + PAD), out: Vec.zeroed_u8(262_144), extra: [] },
-        conns: [], free: [], count: 0, held: [Held { i: 0, from: 0, to: 0, shut: false }; 16], nheld: 0,
+        conns: [], free: 0, count: 0, parts: [Part.new()], spare: [], held: [Held { i: 0, from: 0, to: 0, shut: false }; 16], nheld: 0,
         ring: if settings.ring_from == 0 { no_ring() } else { open_ring() }, ring_from: most(settings.ring_from, 1), turn: 0, ticks: 0, waits: new_waits(),
-        me, since: monotonic(), spent: clock_ns(3), last: 0, calm: 0, heir: 0, give: 0, give_at: 0, sent_off: [], files: [], parcels: [],
+        me, since: monotonic(), spent: clock_ns(3), last: 0, calm: 0, heir: 0, give: 0, give_at: 0, sent_off: [], notes: [], files: [], parcels: [],
     }
     w.set_date()
     let events: Vec<u32> = Vec.filled(MAX_EVENTS * EVENT_WORDS, 0u32)
